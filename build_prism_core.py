@@ -399,6 +399,18 @@ def _entropy_mesh(vg: VesselGeom, axial: Prism3D) -> openmc.RegularMesh:
     return mesh
 
 
+AXIAL_BINS = 20   # power_axial tally: ~5 cm bins over the active height
+
+
+def _axial_mesh(vg: VesselGeom, axial: Prism3D, n: int = AXIAL_BINS) -> openmc.RegularMesh:
+    """One radial bin covering the lattice, n equal axial bins over the active height."""
+    mesh = openmc.RegularMesh(name="axial_power_mesh")
+    mesh.dimension = (1, 1, n)
+    mesh.lower_left = (-vg.lattice_bound_r_cm, -vg.lattice_bound_r_cm, -axial.active_height_cm / 2.0)
+    mesh.upper_right = (vg.lattice_bound_r_cm, vg.lattice_bound_r_cm, axial.active_height_cm / 2.0)
+    return mesh
+
+
 def _require_temperatures(materials) -> None:
     """OpenMC silently runs any material with no temperature at 293.6 K; refuse to."""
     missing = [m.name for m in materials if m.temperature is None]
@@ -653,6 +665,12 @@ def build_model(loadout_path: str, profile: str = "standard"):
         t_cr_tru.scores = ["fission"]
         tallies.append(t_cr_tru)
 
+        # (C3) Axial power shape per zone cell (plot_axial_power.py)
+        t_axial = openmc.Tally(name="power_axial")
+        t_axial.filters = [openmc.CellFilter(cr_cells), openmc.MeshFilter(_axial_mesh(vg, axial))]
+        t_axial.scores = ["kappa-fission"]
+        tallies.append(t_axial)
+
     # (D) Vessel leakage — radial + axial, total and energy-resolved
     t_rad_total = openmc.Tally(name="leakage_radial_total")
     t_rad_total.filters = [openmc.SurfaceFilter(r_ves)]
@@ -848,6 +866,12 @@ def build_model_per_assembly(
         t_fis_asm.filters = [openmc.MaterialFilter(fuel_mats)]
         t_fis_asm.scores = ["fission"]
         tallies.append(t_fis_asm)
+
+        # Axial power shape per assembly (plot_axial_power.py)
+        t_axial = openmc.Tally(name="power_axial")
+        t_axial.filters = [openmc.MaterialFilter(fuel_mats), openmc.MeshFilter(_axial_mesh(vg, axial))]
+        t_axial.scores = ["kappa-fission"]
+        tallies.append(t_axial)
 
     t_rad_total = openmc.Tally(name="leakage_radial_total")
     t_rad_total.filters = [openmc.SurfaceFilter(r_ves)]

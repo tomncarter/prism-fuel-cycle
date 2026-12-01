@@ -104,6 +104,8 @@ class CycleRunnerConfig:
     equilibrium_window: int = 3            # cycles to check for stability
     keff_tolerance_pcm: float = 100.0
     cr_tolerance: float = 0.01
+    tru_mass_tolerance: float = 0.01       # relative, in-core TRU at BOC
+    reload_scale_tolerance: float = 0.02   # relative
 
     @property
     def timesteps(self) -> list[float]:
@@ -315,6 +317,8 @@ class CycleRunner:
                 window=self.cfg.equilibrium_window,
                 keff_tolerance_pcm=self.cfg.keff_tolerance_pcm,
                 cr_tolerance=self.cfg.cr_tolerance,
+                tru_mass_tolerance=self.cfg.tru_mass_tolerance,
+                reload_scale_tolerance=self.cfg.reload_scale_tolerance,
             ):
                 print(f"\n  Equilibrium reached after cycle {cycle}.")
                 break

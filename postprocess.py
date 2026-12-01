@@ -4,6 +4,8 @@ postprocess.py — Extract OpenMC depletion results to Parquet files.
 Usage:
     python postprocess.py [runs_dir] [results_dir]
 
+runs_dir is either the parent of many run directories or a single run directory.
+
 Defaults:
     runs_dir    = ./runs
     results_dir = ./results
@@ -13,6 +15,7 @@ Outputs (all in results_dir):
     tallies.parquet     — final-step tally snapshots (fission split, breeding, leakage)
     spectra.parquet     — energy-resolved tally snapshots at final step
     inventories.parquet — key nuclide masses vs time for all depletable materials
+    axial.parquet       — axial power (power_axial tally) per zone and z bin, final step
 """
 from __future__ import annotations
 
@@ -214,13 +217,28 @@ def extract_metadata(
     return meta
 
 
+def extract_axial(sp_file: Path, run_tag: str, time_days: float) -> pd.DataFrame | None:
+    """power_axial summed by zone: one row per (zone, z bin); None if the tally is absent."""
+    from plot_axial_power import axial_by_zone
+    res = axial_by_zone(sp_file)
+    if res is None:
+        return None
+    edges, zones = res
+    rows = [dict(run_tag=run_tag, time_days=time_days, zone=z,
+                 z_lo_cm=edges[i], z_hi_cm=edges[i + 1],
+                 kappa_fission=m[i], kappa_fission_std=s[i],
+                 relative_power=m[i] / m.mean())
+            for z, (m, s) in zones.items() for i in range(len(m))]
+    return pd.DataFrame(rows)
+
+
 def process_run(run_dir: Path, run_tag: str):
     print(f"  Processing {run_tag} ...")
 
     dep_file = run_dir / "depletion_results.h5"
     sp_file  = _find_final_statepoint(run_dir)
 
-    keff_df = inv_df = tally_df = spec_df = None
+    keff_df = inv_df = tally_df = spec_df = axial_df = None
     results = None
 
     if dep_file.exists():
@@ -251,6 +269,7 @@ def process_run(run_dir: Path, run_tag: str):
         final_time = float(keff_df["time_days"].iloc[-1]) if keff_df is not None and len(keff_df) else 0.0
         tally_df = extract_tallies(sp_obj, run_tag, final_time)
         spec_df  = extract_spectra(sp_obj, run_tag, final_time)
+        axial_df = extract_axial(sp_file, run_tag, final_time)
     else:
         print(f"    WARNING: no statepoint found in {run_dir}")
 
@@ -258,7 +277,13 @@ def process_run(run_dir: Path, run_tag: str):
     if sp_obj is not None:
         sp_obj.close()
 
-    return keff_df, inv_df, tally_df, spec_df, meta
+    return keff_df, inv_df, tally_df, spec_df, axial_df, meta
+
+
+def _is_run_dir(path: Path) -> bool:
+    """True if *path* is itself a run (has OpenMC output), not a parent of runs."""
+    return ((path / "depletion_results.h5").exists()
+            or any(path.glob("statepoint.*.h5")))
 
 
 def main(runs_dir: Path, results_dir: Path):
@@ -268,9 +293,16 @@ def main(runs_dir: Path, results_dir: Path):
     all_inv      = []
     all_tallies  = []
     all_spectra  = []
+    all_axial    = []
     all_metadata = []
 
-    run_dirs = sorted(runs_dir.iterdir()) if runs_dir.exists() else []
+    if not runs_dir.exists():
+        run_dirs = []
+    elif _is_run_dir(runs_dir):
+        # A single run directory was passed, not the parent runs/ directory.
+        run_dirs = [runs_dir]
+    else:
+        run_dirs = sorted(runs_dir.iterdir())
     if not run_dirs:
         print(f"No run directories found in {runs_dir}")
         return
@@ -279,11 +311,12 @@ def main(runs_dir: Path, results_dir: Path):
         if not run_dir.is_dir():
             continue
         run_tag = run_dir.name
-        k, inv, t, s, meta = process_run(run_dir, run_tag)
+        k, inv, t, s, ax, meta = process_run(run_dir, run_tag)
         if k    is not None: all_keff.append(k)
         if inv  is not None: all_inv.append(inv)
         if t    is not None and not t.empty: all_tallies.append(t)
         if s    is not None and not s.empty: all_spectra.append(s)
+        if ax   is not None: all_axial.append(ax)
         all_metadata.append(meta)
 
     def _save(frames, name):
@@ -300,6 +333,7 @@ def main(runs_dir: Path, results_dir: Path):
     _save(all_inv,     "inventories.parquet")
     _save(all_tallies, "tallies.parquet")
     _save(all_spectra, "spectra.parquet")
+    _save(all_axial,   "axial.parquet")
 
     meta_df = pd.DataFrame(all_metadata)
     meta_path = results_dir / "metadata.parquet"

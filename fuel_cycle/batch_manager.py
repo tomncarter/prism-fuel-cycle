@@ -202,13 +202,21 @@ class BatchManager:
         window: int = 3,
         keff_tolerance_pcm: float = 100.0,
         cr_tolerance: float = 0.01,
+        tru_mass_tolerance: float = 0.01,
+        reload_scale_tolerance: float = 0.02,
     ) -> bool:
         """
-        Return True if the last `window` cycles show stable BOEC k-eff and CR.
+        Return True if the last `window` cycles are stable in every metric.
 
-        Stability criteria (T7.1 / T7.3):
-          - BOEC k-eff variation < keff_tolerance_pcm over the window
-          - CR variation < cr_tolerance (relative) over the window
+        Stability criteria (T7.1 / T7.3), each over the window:
+          - BOEC k-eff variation < keff_tolerance_pcm
+          - CR variation < cr_tolerance (relative)
+          - in-core TRU mass at BOC variation < tru_mass_tolerance (relative)
+          - reload scale variation < reload_scale_tolerance (relative)
+
+        k and CR alone can look flat while the inventory is still building up
+        (weapons-Pu core, 2026-11-27: stopped at cycle 6 with in-core TRU still
+        rising ~3 %/window and the reload scale swinging between 1.00 and 1.08).
         """
         records = state.cycle_records
         if len(records) < window:
@@ -221,9 +229,20 @@ class BatchManager:
             return False
 
         crs = [r.conversion_ratio for r in recent if r.conversion_ratio is not None]
-        if len(crs) == window:
-            cr_range = (max(crs) - min(crs)) / (sum(crs) / len(crs))
-            if cr_range >= cr_tolerance:
-                return False
+        if len(crs) == window and _rel_range(crs) >= cr_tolerance:
+            return False
+
+        if _rel_range([r.tru_mass_kg for r in recent]) >= tru_mass_tolerance:
+            return False
+
+        if _rel_range([r.reload_scale for r in recent]) >= reload_scale_tolerance:
+            return False
 
         return True
+
+
+def _rel_range(values) -> float:
+    """(max - min) / mean; 0 for an empty or zero-mean sequence."""
+    values = list(values)
+    mean = sum(values) / len(values) if values else 0.0
+    return (max(values) - min(values)) / mean if mean else 0.0

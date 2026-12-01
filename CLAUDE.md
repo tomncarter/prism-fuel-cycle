@@ -42,6 +42,12 @@ Per-assembly burnup for a cycle run (written automatically when `fuel_cycle.cycl
 ./run_openmc.sh python -m fuel_cycle.burnup_map runs/<run>__cycles__cycle [--cycle N | --all]   # → <run>/burnup/
 ```
 
+Axial power (`power_axial` tally; runs made before 2026-11-29 lack it) and article figures:
+```bash
+./run_openmc.sh python plot_axial_power.py runs/<run> [--cycle N]   # → figures/axial/
+./run_openmc.sh python article_figures.py [fig1 fig2 ...]          # k103 cycle runs → figures/article/
+```
+
 Files under `runs/` are written by the container as root — delete them with
 `./run_openmc.sh rm -rf runs/<dir>`.
 

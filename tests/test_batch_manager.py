@@ -110,3 +110,34 @@ def test_driver_residence_is_three_cycles():
 def test_equilibrium_check_needs_a_full_window():
     _, mgr, state = _start()
     assert not mgr.is_at_equilibrium(state)
+
+
+def _records(rows):
+    """CycleRecords from (BOEC k, CR, in-core TRU kg, reload scale) rows."""
+    from fuel_cycle.state import CycleRecord
+    return [
+        CycleRecord(cycle=i, boec_keff=k, boec_keff_unc=0.001, eoec_keff=k,
+                    eoec_keff_unc=0.001, conversion_ratio=cr, tru_mass_kg=tru,
+                    ma_tru_frac=0.0, discharged_tru_kg=0.0, fresh_tru_kg=0.0,
+                    reload_scale=scale)
+        for i, (k, cr, tru, scale) in enumerate(rows)
+    ]
+
+
+def test_equilibrium_needs_stable_inventory_and_reload():
+    # weapons-Pu cycles 4-6 (2026-11-27): k and CR flat, TRU and reload scale not
+    _, mgr, state = _start()
+    state.cycle_records = _records([
+        (1.00569, 1.128, 2337.7, 1.0754),
+        (1.00619, 1.128, 2387.1, 1.0364),
+        (1.00556, 1.133, 2406.0, 1.0770),
+    ])
+    assert not mgr.is_at_equilibrium(state)
+
+    # UNF recycle cycles 14-16: stable in every metric
+    state.cycle_records = _records([
+        (1.00523, 0.867, 2445.9, 1.0099),
+        (1.00525, 0.869, 2443.0, 1.0099),
+        (1.00527, 0.872, 2444.1, 1.0099),
+    ])
+    assert mgr.is_at_equilibrium(state)

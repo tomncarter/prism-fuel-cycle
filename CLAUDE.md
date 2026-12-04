@@ -17,9 +17,12 @@ All simulation commands must be run through the Docker wrapper:
 ./run_openmc.sh python postprocess.py
 ```
 
-Run profiles (`--profile smoke|quick|cycle|standard|production`, default `standard`) set
+Run profiles (`--profile smoke|quick|cycle|burnup|standard|production`, default `standard`) set
 particles/batches and the depletion schedule — see `RUN_PROFILES` in
 `build_prism_core.py`. Non-standard profiles write to `runs/<loadout>__<profile>/`.
+`burnup` (50 inactive + 50 active × 100k) targets the ~100 pcm usually accepted for depletion.
+Spectrum and leakage tallies use the `ECCO-33` structure (`SPECTRUM_GROUPS`); runs before
+2026-12-04 used ad-hoc 7-group bins.
 ```bash
 # Fuel-test matrix (core_loadouts/fueltest_*.json: HALEU, WG-U, RG-Pu, WG-Pu, WG-U+Pu)
 ./run_fuel_tests.sh quick             # BOC k-eff screen, then postprocess
@@ -40,6 +43,31 @@ Fuel-volume-fraction sweep (loading search per Table 14-3 pin design, then TRU a
 Per-assembly burnup for a cycle run (written automatically when `fuel_cycle.cycle_runner` finishes):
 ```bash
 ./run_openmc.sh python -m fuel_cycle.burnup_map runs/<run>__cycles__cycle [--cycle N | --all]   # → <run>/burnup/
+```
+
+Pin-level bundles and axial depletion zones (Tier-2 cycle runs; loadout keys `"pin_level": true`,
+`"axial_zones": 5`, or the flags below; the run dir gets `__pins` / `__z5` and records them in
+`model_detail.json`, so a run can't be resumed with different geometry):
+```bash
+./run_openmc.sh python -m fuel_cycle.cycle_runner core_loadouts/prism_breakeven_k103.json --pins --axial-zones 5 --profile burnup
+./run_openmc.sh python -m fuel_cycle.power_burnup runs/<run> [--cycle N] [--assembly q+1,r-2]   # power-vs-burnup scatter + one assembly's axial zones
+```
+Pin designs (`fuel_params.pin_design`): a `PIN_DESIGNS` key, `"p<pins>_d<OD cm>"` (e.g. `"p217_d0.85"`;
+0.056 cm clad, 75% smear), or `{"pins", "pin_od_cm", "clad_cm"?, "smear_density"?}`. `geometry/pins.py`
+fits the pitch to the duct (wire gap = p − OD ≥ 0.05 cm; max OD ≈ 1.25/1.08/0.95/0.85/0.76 cm for
+127/169/217/271/331 pins). Named ANL designs keep exactly their smeared HM loading; Till & Chang
+`tc_*` designs don't fit this duct at pin level. Zone materials are named `<assembly>_z<k>` (k=0 bottom).
+`power_burnup` estimates the zone split from `power_axial` for single-zone runs.
+
+Movable pinned absorbers (`geometry/absorbers.py`): an assembly type with `"absorber"` (an
+`ABSORBER_DESIGNS` key or dict, optionally `{"design": key, ...overrides}`) and `"insertion"`
+(fraction of active height covered by B4C, 0 = out) becomes universe `u_absorber_<type>`: fixed outer
+duct around a moving part (inner duct, Na follower, B4C pin bundle, pin plenum) placed by
+`Cell.translation`. Works in both builders. Designs `control_37` (37 × 1.85 cm) and `shutdown_19`
+(19 × 2.90 cm) are **assumed** (no PRISM absorber data in `sources/`); natural boron, 92% TD, He gap
+as void. Loadouts using `u_control`/`u_control_withdrawn` keep the old solid-B4C/sodium universes.
+```bash
+./run_openmc.sh python -m fuel_cycle.rod_worth core_loadouts/prism_breakeven_k103_rods.json [--types control] [--insertions 0,0.5,1] [--bank]
 ```
 
 Axial power (`power_axial` tally; runs made before 2026-11-29 lack it) and article figures:

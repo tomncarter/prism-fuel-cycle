@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import os
 import sys
+import json
+import re
 from pathlib import Path
 
 import openmc.deplete
@@ -41,9 +43,12 @@ def _total(comp: dict) -> float:
 def check(run_dir: str, loadout_path: str = "core_loadouts/prism_breakeven.json") -> bool:
     run = Path(run_dir)
     state = CycleState.from_json(str(run / CycleRunner.STATE_FILE))
-    runner = CycleRunner(loadout_path, run_dir, CycleRunnerConfig(cycle_length_days=1.0))
+    detail_path = run / "model_detail.json"
+    detail = json.loads(detail_path.read_text()) if detail_path.exists() else {}
+    runner = CycleRunner(loadout_path, run_dir, CycleRunnerConfig(
+        cycle_length_days=1.0, pin_level=detail.get("pin_level", False),
+        axial_zones=detail.get("axial_zones", 1)))
     runner._load_loadout()
-    vol = runner._assembly_vol_cm3
 
     burnup_g = 0.0
     fresh_built_g = 0.0
@@ -60,7 +65,7 @@ def check(run_dir: str, loadout_path: str = "core_loadouts/prism_breakeven.json"
         eoc_hm = {n: _hm_grams(m) for n, m in eoc_mats.items()}
         eoc = {n: _total(h) for n, h in eoc_hm.items()}
 
-        fresh = [n for n in boc if n.endswith(f"_c{c:03d}") and c > 0]
+        fresh = [n for n in boc if c > 0 and re.search(rf"_c{c:03d}(_z\d+)?$", n)]
         fresh_built_g += sum(boc[n] for n in fresh)
         for n in boc:
             if n in prev_eoc:
@@ -77,11 +82,11 @@ def check(run_dir: str, loadout_path: str = "core_loadouts/prism_breakeven.json"
     for mid, e in state.in_core.items():
         if e.cycle_loaded == state.current_cycle:
             ref = runner._ref_mats[e.assembly_type]
-            g = _total(_hm_grams(_fresh_material(mid, ref, e.fresh_hm_vec, vol)))
+            g = _total(_hm_grams(_fresh_material(mid, ref, e.fresh_hm_vec, ref.volume)))
             pending_g += g
             in_core_g += g
         else:
-            in_core_g += _total(eoc_hm[mid])
+            in_core_g += sum(_total(eoc_hm[n]) for n in runner._zone_names(mid))
     fresh_built_g += pending_g
 
     L = state.ledger_g

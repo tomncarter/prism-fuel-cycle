@@ -6,6 +6,12 @@ from typing import Tuple
 @dataclass(frozen=True)
 class Prism3D:
     active_height_cm: float = 101.60  # default; loadouts override via "active_height_cm" (66.0 / 106.7 PRISM missions)
+    axial_zones: int = 1              # depletion zones per fuel assembly (Tier-2 model); loadout "axial_zones"
+
+    def zone_edges_cm(self) -> list[float]:
+        """z of the zone boundaries, bottom to top (axial_zones + 1 values)."""
+        H, n = self.active_height_cm, self.axial_zones
+        return [-H / 2.0 + k * H / n for k in range(n + 1)]
 
 @dataclass(frozen=True)
 class AssemblyGeom:

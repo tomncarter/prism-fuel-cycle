@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import openmc
 
 from geometry.params import AssemblyGeom
+from geometry.pins import PinLattice, design_from_pin_geometry, parse_pin_name
 
 # -----------------------------
 # Tunable knobs (Tier-1)
@@ -143,10 +144,36 @@ def recipe_from_cell_fractions(fuel: float, coolant: float, structure: float,
                        steel=(structure - f_duct) / f_in)
 
 
+def resolve_pin_design(fuel_params: dict | None = None) -> dict | None:
+    """
+    Whole-cell pin design of an assembly type, from fuel_params["pin_design"]:
+      - a PIN_DESIGNS key ("anl_sprism_driver", ...)
+      - "p<pins>_d<OD cm>", e.g. "p217_d0.85" (0.056 cm clad, 75% smear)
+      - {"pins": 217, "pin_od_cm": 0.85, "clad_cm"?: 0.056, "smear_density"?: 0.75}
+    Neither -> DEFAULT_PIN_DESIGN.  None for "legacy" and "volume_fractions"
+    specs, which have no pin geometry.
+    """
+    fp = fuel_params or {}
+    if fp.get("volume_fractions") is not None:
+        return None
+    spec = fp.get("pin_design", DEFAULT_PIN_DESIGN)
+    if isinstance(spec, dict):
+        return design_from_pin_geometry(**spec)
+    if spec == "legacy":
+        return None
+    if spec in PIN_DESIGNS:
+        return PIN_DESIGNS[spec]
+    parsed = parse_pin_name(spec)
+    if parsed is None:
+        raise ValueError(f"unknown pin_design {spec!r}; choose from {sorted(PIN_DESIGNS)}, "
+                         f"'p<pins>_d<OD cm>' (e.g. 'p217_d0.85'), a dict, or 'legacy'")
+    return parsed
+
+
 def resolve_recipe(fuel_params: dict | None = None) -> SmearRecipe:
     """
     Recipe for one assembly type from its fuel_params:
-      "pin_design": a PIN_DESIGNS key, or "legacy"
+      "pin_design": see resolve_pin_design, or "legacy"
       "volume_fractions": {"basis": "cell"|"interior", "fuel", "coolant", "structure", "bond"?}
     Neither -> DEFAULT_PIN_DESIGN.
     """
@@ -160,13 +187,23 @@ def resolve_recipe(fuel_params: dict | None = None) -> SmearRecipe:
         if basis == "interior":
             return SmearRecipe(fuel=vf["fuel"], sodium=vf["coolant"], steel=vf["structure"])
         raise ValueError(f"volume_fractions basis must be 'cell' or 'interior', got {basis!r}")
-    name = fp.get("pin_design", DEFAULT_PIN_DESIGN)
-    if name == "legacy":
+    d = resolve_pin_design(fp)
+    if d is None:
         return LEGACY_RECIPE
-    if name not in PIN_DESIGNS:
-        raise ValueError(f"unknown pin_design {name!r}; choose from {sorted(PIN_DESIGNS)} or 'legacy'")
-    d = PIN_DESIGNS[name]
     return recipe_from_cell_fractions(d["fuel"], d["coolant"], d["structure"], bond=d["bond"])
+
+
+def pin_lattice_for(fuel_params: dict | None = None) -> PinLattice:
+    """Pin bundle of an assembly type (pin-level model); same HM loading as its smeared recipe."""
+    d = resolve_pin_design(fuel_params)
+    if d is None:
+        raise ValueError("pin-level geometry needs a pin_design; 'legacy' and "
+                         "'volume_fractions' specs have no pins")
+    return PinLattice.from_cell_fractions(d)
+
+
+# Pin-level fuel material: the slug alone (bond, clad and coolant are separate cells)
+FUEL_ONLY = SmearRecipe(fuel=1.0, sodium=0.0, steel=0.0)
 
 
 # Operating temperatures (K).  Sodium inlet/outlet are Triplett 2012 Table I
@@ -326,12 +363,14 @@ def make_smeared_fuel(name: str, hm_vec: dict, zr_frac: float = ZR_METAL_FRAC,
         m.add_element("Zr", n_zr)
 
     # Coolant sodium (plus bond sodium in the legacy recipe):
-    m.add_element("Na", rc.sodium * _RHO_NA * na_av / openmc.data.atomic_weight("Na"))
+    if rc.sodium > 0.0:
+        m.add_element("Na", rc.sodium * _RHO_NA * na_av / openmc.data.atomic_weight("Na"))
 
     # Cladding + wire wrap (simple Fe/Cr surrogate):
-    n_steel = rc.steel * _steel_number_density()
-    m.add_element("Fe", n_steel * 0.88)
-    m.add_element("Cr", n_steel * 0.12)
+    if rc.steel > 0.0:
+        n_steel = rc.steel * _steel_number_density()
+        m.add_element("Fe", n_steel * 0.88)
+        m.add_element("Cr", n_steel * 0.12)
 
     m.set_density("sum")
     m.temperature = T_INTERIOR_K
@@ -362,6 +401,44 @@ def make_blended_na_steel(
     m.add_element("Cr", steel_vol_frac * 0.12)
     m.set_density("g/cm3", na_frac * sodium_density(temperature_K) + steel_vol_frac * _RHO_STEEL)
     m.temperature = temperature_K
+    return m
+
+
+_RHO_B4C_NATURAL = 2.52   # theoretical density, natural boron (g/cm3)
+
+
+def make_b4c(name: str, b10_atom_frac: float = 0.199, density_frac: float = 1.0,
+             temperature_K: float = T_COOLANT_K) -> openmc.Material:
+    """
+    B4C with a given B-10 atom fraction of boron.  Theoretical density scales
+    with molar mass at fixed molar volume (2.52 g/cm3 at natural boron), then
+    density_frac (pellet % TD).
+    """
+    m_b = lambda f: f * openmc.data.atomic_mass("B10") + (1 - f) * openmc.data.atomic_mass("B11")
+    c = openmc.data.atomic_weight("C")
+    rho = _RHO_B4C_NATURAL * (4 * m_b(b10_atom_frac) + c) / (4 * m_b(0.199) + c) * density_frac
+    m = openmc.Material(name=name)
+    m.add_nuclide("B10", 4 * b10_atom_frac)
+    m.add_nuclide("B11", 4 * (1 - b10_atom_frac))
+    m.add_element("C", 1.0)
+    m.set_density("g/cm3", rho)
+    m.temperature = temperature_K
+    m.depletable = False
+    return m
+
+
+def make_na_steel_void(name: str, na_frac: float, steel_frac: float,
+                       temperature_K: float = T_COOLANT_K) -> openmc.Material:
+    """Sodium + steel at the given volume fractions; the remainder (gas) is void."""
+    na_av = _avogadro_b_cm()
+    m = openmc.Material(name=name)
+    m.add_element("Na", na_frac * sodium_density(temperature_K) * na_av / openmc.data.atomic_weight("Na"))
+    n_steel = steel_frac * _steel_number_density()
+    m.add_element("Fe", n_steel * 0.88)
+    m.add_element("Cr", n_steel * 0.12)
+    m.set_density("sum")
+    m.temperature = temperature_K
+    m.depletable = False
     return m
 
 
@@ -433,12 +510,15 @@ def _make_structural_mats() -> dict:
     return mats
 
 
-def make_materials_from_loadout(asm_types: dict):
+def make_materials_from_loadout(asm_types: dict, pin_level: bool = False):
     """
     Build materials from a loadout's assembly_types dict.
 
     Replaces make_materials() for loadout-driven runs. Produces the same
     mats_dict key names expected by UniverseFactory.build_all().
+
+    pin_level: fuel and blanket materials are the bare slug (FUEL_ONLY) for the
+    pin-by-pin bundle instead of the smeared assembly interior.
 
     Returns (openmc.Materials, mats_dict) — same signature as make_materials().
     """
@@ -460,13 +540,13 @@ def make_materials_from_loadout(asm_types: dict):
                 pu_vector=fp.get("pu_vector", "reactor_grade"),
                 u_vector=fp.get("u_vector", "u238"),
                 zr_frac=fp.get("zr_frac", ZR_METAL_FRAC),
-                recipe=resolve_recipe(fp),
+                recipe=FUEL_ONLY if pin_level else resolve_recipe(fp),
             )
         elif kind == "blanket":
             mats[mat_key] = make_smeared_blanket(
                 name=mat_key,
                 u235_frac=fp["u235_frac"],
-                recipe=resolve_recipe(fp),
+                recipe=FUEL_ONLY if pin_level else resolve_recipe(fp),
             )
 
     return openmc.Materials(list(mats.values())), mats

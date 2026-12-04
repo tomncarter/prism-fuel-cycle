@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
 from geometry.hexmap import full_hex_coords, hex_distance
+from geometry.absorbers import absorber_universe
 from geometry.params import Prism3D
 
 Axial = Tuple[int, int]
@@ -46,12 +47,21 @@ def _auto_material_id(type_name: str, q: int, r: int) -> str:
 
 
 def load_axial(path: str) -> Prism3D:
-    """Axial geometry of a loadout: its "active_height_cm", else the Prism3D default."""
+    """Axial geometry of a loadout: its "active_height_cm" and "axial_zones", else Prism3D defaults."""
     with open(path) as f:
         doc = json.load(f)
+    kw = {}
     if "active_height_cm" in doc:
-        return Prism3D(active_height_cm=float(doc["active_height_cm"]))
-    return Prism3D()
+        kw["active_height_cm"] = float(doc["active_height_cm"])
+    if "axial_zones" in doc:
+        kw["axial_zones"] = int(doc["axial_zones"])
+    return Prism3D(**kw)
+
+
+def load_pin_level(path: str) -> bool:
+    """Whether a loadout asks for the pin-by-pin fuel model ("pin_level": true)."""
+    with open(path) as f:
+        return bool(json.load(f).get("pin_level", False))
 
 
 def rotate60(q: int, r: int, k: int = 1) -> Axial:
@@ -184,7 +194,7 @@ def load_core(path: str) -> tuple[list[AssemblyPosition], dict]:
         positions.append(AssemblyPosition(
             q=q, r=r,
             type=type_name,
-            universe=at["universe"],
+            universe=absorber_universe(type_name) if "absorber" in at else at["universe"],
             material_id=entry.get("material_id", _auto_material_id(type_name, q, r)),
             fuel_params=at.get("fuel_params", {}),
         ))

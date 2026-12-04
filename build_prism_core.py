@@ -43,10 +43,27 @@ RUN_PROFILES = {
     # run at ~2,000 p/s.  Reload searches keep their own, tighter k-eff.
     "cycle": dict(particles=5_000, batches=60, inactive=20,
                   timesteps=[5, 25, 60, 90, 90, 90]),
+    # Depletion statistics recommended in review (Colorado School of Mines,
+    # 2026-12): 50 inactive + 50 active x 100k = 5M active histories, aiming at
+    # the ~100 pcm k-eff uncertainty usually accepted for burnup work.
+    "burnup": dict(particles=100_000, batches=100, inactive=50,
+                   timesteps=[5, 25, 60, 90, 90, 90]),
     # T5.1 target statistics (≤15 pcm); expensive.
     "production": dict(particles=5_000_000, batches=600, inactive=100,
                        timesteps=[TIMESTEP_DAYS] * N_CYCLES),
 }
+
+# Energy groups for spectrum / leakage tallies: a named structure from
+# openmc.mgxs.GROUP_STRUCTURES.  ECCO-33 is the standard fast-reactor
+# few-group set (ERANOS/ECCO).  Runs before 2026-12-04 used ad-hoc
+# 7-group bins [1e-3, 0.1, 1, 1e2, 1e4, 1e5, 1e6, 2e7] eV.
+SPECTRUM_GROUPS = "ECCO-33"
+
+
+def spectrum_bins(name: str = SPECTRUM_GROUPS):
+    """Energy bin edges (eV) of a built-in OpenMC group structure."""
+    import openmc.mgxs
+    return openmc.mgxs.GROUP_STRUCTURES[name]
 
 
 @contextmanager
@@ -59,6 +76,7 @@ def _working_dir(path: str):
     finally:
         os.chdir(orig)
 
+from geometry.absorbers import rods_from_types
 from geometry.params import AssemblyGeom, Prism3D, VesselGeom
 from geometry.universe_factory import UniverseFactory
 from materials.tier1_homog import make_materials, make_materials_from_loadout
@@ -439,9 +457,10 @@ def build_model(loadout_path: str, profile: str = "standard"):
     axial = load_axial(loadout_path)
     vg = VesselGeom()
 
-    # Universes
+    # Universes (pinned absorber assemblies for types with an "absorber" entry)
     uf = UniverseFactory(ag, mats_dict)
-    univs = uf.build_all()
+    univs = uf.build_all(rods=rods_from_types(asm_types), active_height_cm=axial.active_height_cm)
+    materials.extend(uf.extra_materials)
 
     # Flat assignment dict: (q, r) -> universe name  (used by lattice builder + debug plots)
     assignment = {(p.q, p.r): p.universe for p in positions}
@@ -607,8 +626,8 @@ def build_model(loadout_path: str, profile: str = "standard"):
         t_outer.scores = ["fission"]
         tallies.append(t_outer)
 
-    # (B) Flux spectrum in driver fuel — coarse few-group fast-focused bins
-    e_bins = [1e-3, 1e-1, 1.0, 1e2, 1e4, 1e5, 1e6, 2e7]
+    # (B) Flux spectrum in driver fuel — standard OpenMC group structure
+    e_bins = spectrum_bins()
     if fuel_cells:
         t_flux = openmc.Tally(name="flux_spectrum_fuel")
         t_flux.filters = [
@@ -709,10 +728,12 @@ def build_model(loadout_path: str, profile: str = "standard"):
 
 def build_model_per_assembly(
     positions,               # list[AssemblyPosition] from core_maps.loader
-    per_asm_fuel_mats: dict, # {material_id: openmc.Material} for fuel positions
+    per_asm_fuel_mats: dict, # {material_id: Material | [Material per axial zone]} for fuel positions
     base_mats_dict: dict,    # structural materials: sodium, ht9, reflector, etc.
     settings_override: dict | None = None,
     axial: Prism3D | None = None,  # default Prism3D(); see core_maps.loader.load_axial
+    pin_lattices: dict | None = None,  # {assembly type: PinLattice}; None = smeared interiors
+    rods: dict | None = None,          # {universe: RodSpec}; geometry.absorbers.rods_from_types
 ) -> openmc.Model:
     """
     Build an OpenMC model where each fuel assembly position has its own
@@ -724,27 +745,35 @@ def build_model_per_assembly(
 
     Args:
         positions:          list of AssemblyPosition objects (from load_core)
-        per_asm_fuel_mats:  {material_id: openmc.Material} for each fuel slot
+        per_asm_fuel_mats:  {material_id: openmc.Material} for each fuel slot, or
+                            {material_id: [Material, ...]} with one material per
+                            axial zone (bottom to top; len == axial.axial_zones)
         base_mats_dict:     structural material dict (same structure as mats_dict
                             returned by make_materials / make_materials_from_loadout)
         settings_override:  optional dict of Settings attribute overrides
                             (e.g. {"particles": 5_000_000, "batches": 600})
-        axial:              axial geometry (active height)
+        axial:              axial geometry (active height, depletion zones)
+        pin_lattices:       pin-by-pin bundle per assembly type (pin-level model);
+                            fuel materials are then bare slugs
+        rods:               pinned absorber assemblies and their insertion
     """
     ag = AssemblyGeom()
     axial = axial or Prism3D()
+    zone_planes = [openmc.ZPlane(z0=z) for z in axial.zone_edges_cm()[1:-1]]
     vg = VesselGeom()
 
     uf = UniverseFactory(ag, base_mats_dict)
     # Build the shared non-fuel universes
-    shared_univs = uf.build_all()
+    shared_univs = uf.build_all(rods=rods, active_height_cm=axial.active_height_cm)
 
     # Build per-assembly universes for fuel positions; fall back to shared for others
     position_univs: dict = {}
     for p in positions:
         if p.material_id in per_asm_fuel_mats:
             position_univs[(p.q, p.r)] = uf.build_for_material(
-                p.material_id, per_asm_fuel_mats[p.material_id]
+                p.material_id, per_asm_fuel_mats[p.material_id],
+                pin_lattice=(pin_lattices or {}).get(p.type),
+                zone_planes=zone_planes if isinstance(per_asm_fuel_mats[p.material_id], list) else None,
             )
         else:
             position_univs[(p.q, p.r)] = shared_univs[p.universe]
@@ -807,8 +836,10 @@ def build_model_per_assembly(
     # Structural materials plus the per-assembly fuel.  The zone-default fuel
     # materials in base_mats_dict are depletable but unplaced (no volume), so
     # they must stay out of the list or the depletion operator rejects them.
+    fuel_mats = [m for v in per_asm_fuel_mats.values() for m in (v if isinstance(v, list) else [v])]
     all_mats = [m for m in base_mats_dict.values() if not m.depletable]
-    all_mats += list(per_asm_fuel_mats.values())
+    all_mats += uf.extra_materials
+    all_mats += fuel_mats
     materials = openmc.Materials(all_mats)
 
     settings = openmc.Settings()
@@ -831,9 +862,8 @@ def build_model_per_assembly(
 
     # Tallies — same as build_model plus CR and per-assembly fission tallies
     tallies = openmc.Tallies()
-    e_bins = [1e-3, 1e-1, 1.0, 1e2, 1e4, 1e5, 1e6, 2e7]
+    e_bins = spectrum_bins()
 
-    fuel_mats = list(per_asm_fuel_mats.values())
     if fuel_mats:
         t_flux = openmc.Tally(name="flux_spectrum_fuel")
         t_flux.filters = [openmc.MaterialFilter(fuel_mats), openmc.EnergyFilter(e_bins)]

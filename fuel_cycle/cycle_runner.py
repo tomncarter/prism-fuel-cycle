@@ -14,7 +14,12 @@ Orchestrates:
 Assembly naming: each assembly gets a unique material name, the lattice slot it
 occupies plus its load cycle (e.g. "inner_fuel_q+1_r-2_c004").  Slots are
 reused; names are not, so a fresh assembly never inherits the composition of
-the one it replaced.
+the one it replaced.  With axial depletion zones ("axial_zones" > 1) each
+assembly holds one material per zone, "<assembly>_z0" (bottom) .. "_z<n-1>";
+assemblies never move axially, so zone k carries over to zone k.
+
+Geometry detail ("pin_level", "axial_zones": loadout keys or CLI flags) is
+fixed for a run directory and recorded in model_detail.json.
 
 Directory layout produced:
   {run_dir}/
@@ -34,6 +39,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import warnings
 from dataclasses import dataclass, field, replace
@@ -43,10 +49,11 @@ from typing import Optional
 import openmc
 import openmc.deplete
 
-from core_maps.loader import load_axial, load_core, AssemblyPosition
+from core_maps.loader import load_axial, load_core, load_pin_level, AssemblyPosition
 from build_prism_core import build_model_per_assembly, RUN_PROFILES, CHAIN_FILE, POWER_MWth
+from geometry.absorbers import rods_from_types
 from geometry.params import AssemblyGeom
-from materials.tier1_homog import make_materials_from_loadout, PU_VECTORS
+from materials.tier1_homog import make_materials_from_loadout, pin_lattice_for, PU_VECTORS
 from fuel_cycle.state import CycleState, InCoreEntry, CycleRecord, assembly_id
 from fuel_cycle.nfrc import (
     NFRCConfig, HEAVY_METAL_ELEMENTS, TRU_ELEMENTS,
@@ -63,6 +70,8 @@ BLANKET_UNIVERSES = {
 }
 
 FISSILE_NUCLIDES = ("U235", "Pu239", "Pu241")
+# Depletable fuel material: <type>_q<q>_r<r>_c<cycle loaded>[_z<axial zone>]
+MATERIAL_RE = re.compile(r"^(?P<type>.+)_q[+-]?\d+_r[+-]?\d+_c\d+(?:_z(?P<zone>\d+))?$")
 AVOGADRO = 6.02214076e23
 
 
@@ -84,6 +93,10 @@ class CycleRunnerConfig:
 
     # OpenMC transport statistics: a build_prism_core.RUN_PROFILES name
     profile: str = "standard"
+
+    # Geometry detail; None = the loadout's "pin_level" / "axial_zones" (default off / 1)
+    pin_level: Optional[bool] = None
+    axial_zones: Optional[int] = None
 
     # Batch management (blanket zones only apply when the loadout has blankets)
     batch: BatchConfig = field(default_factory=BatchConfig.prism_breeder)
@@ -263,7 +276,8 @@ class CycleRunner:
         self._positions: list[AssemblyPosition] = []
         self._asm_types: dict = {}
         self._base_mats_dict: dict = {}
-        self._assembly_vol_cm3: float = 0.0
+        self._asm_vol: dict = {}         # assembly type -> fuel volume per assembly (cm3)
+        self._pin_lattices: Optional[dict] = None   # assembly type -> PinLattice (pin-level)
         self._ref_mats: dict = {}        # assembly type -> zone-default material (volume set)
         self._eoc_cache: dict = {}       # cycle -> {material name: EOC openmc.Material}
         self._driver_types: frozenset = frozenset()
@@ -282,6 +296,7 @@ class CycleRunner:
         """
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._load_loadout()
+        self._check_model_detail()
 
         state = self._load_or_initialize_state()
 
@@ -332,11 +347,18 @@ class CycleRunner:
         if self.cfg.cycle_length_days is None:
             with open(self.loadout_path) as f:
                 self.cfg.cycle_length_days = float(json.load(f).get("cycle_length_days", 365.0))
-        _, self._base_mats_dict = make_materials_from_loadout(self._asm_types)
-        ag = AssemblyGeom()
+        if self.cfg.pin_level is None:
+            self.cfg.pin_level = load_pin_level(self.loadout_path)
         self._axial = load_axial(self.loadout_path)
+        if self.cfg.axial_zones is None:
+            self.cfg.axial_zones = self._axial.axial_zones
+        self._axial = replace(self._axial, axial_zones=self.cfg.axial_zones)
+        _, self._base_mats_dict = make_materials_from_loadout(
+            self._asm_types, pin_level=self.cfg.pin_level)
+        ag = AssemblyGeom()
         f2f = ag.duct_inner_flat_to_flat_cm
-        self._assembly_vol_cm3 = (math.sqrt(3) / 2.0) * f2f ** 2 * self._axial.active_height_cm
+        interior_vol = (math.sqrt(3) / 2.0) * f2f ** 2 * self._axial.active_height_cm
+        self._pin_lattices = {} if self.cfg.pin_level else None
 
         drivers, blankets = set(), set()
         for type_name, at in self._asm_types.items():
@@ -345,12 +367,50 @@ class CycleRunner:
             if mat_key is None:
                 continue
             (drivers if universe in DRIVER_UNIVERSES else blankets).add(type_name)
+            if self.cfg.pin_level:
+                pl = pin_lattice_for(at.get("fuel_params"))
+                self._pin_lattices[type_name] = pl
+                self._asm_vol[type_name] = pl.fuel_area_cm2 * self._axial.active_height_cm
+                print(f"  {type_name}: {pl.describe()}")
+            else:
+                self._asm_vol[type_name] = interior_vol
             ref = self._base_mats_dict[mat_key]
             self._ref_mats[type_name] = _clone_material(
-                ref, f"_ref_{type_name}", self._assembly_vol_cm3
+                ref, f"_ref_{type_name}", self._asm_vol[type_name]
             )
         self._driver_types = frozenset(drivers)
         self._blanket_types = frozenset(blankets)
+
+    @property
+    def _n_zones(self) -> int:
+        return self._axial.axial_zones
+
+    def _zone_names(self, mid: str) -> list[str]:
+        """Material names of an assembly, bottom zone first."""
+        n = self._n_zones
+        return [mid] if n == 1 else [f"{mid}_z{k}" for k in range(n)]
+
+    def _zone_vol(self, asm_type: str) -> float:
+        return self._asm_vol[asm_type] / self._n_zones
+
+    def _asm_hm_g(self, mats: dict, mid: str) -> dict:
+        """{nuclide: grams} of heavy metal in an assembly, summed over its zones."""
+        return _sum_comps(_hm_grams(mats[n]) for n in self._zone_names(mid))
+
+    def _check_model_detail(self) -> None:
+        """A run directory keeps one geometry; refuse to resume it with another."""
+        detail = {"pin_level": bool(self.cfg.pin_level), "axial_zones": self._n_zones}
+        path = self.run_dir / "model_detail.json"
+        if path.exists():
+            saved = json.loads(path.read_text())
+        elif (self.run_dir / self.STATE_FILE).exists():
+            saved = {"pin_level": False, "axial_zones": 1}   # runs made before the option
+        else:
+            path.write_text(json.dumps(detail, indent=2))
+            return
+        if saved != detail:
+            raise RuntimeError(f"{self.run_dir} was run with {saved}; this run asks for "
+                               f"{detail}.  Use another --run-dir.")
 
     @property
     def _fuel_types(self) -> frozenset:
@@ -393,7 +453,10 @@ class CycleRunner:
         out = {}
         for m in mats:
             if m.depletable:
-                m.volume = self._assembly_vol_cm3
+                match = MATERIAL_RE.match(m.name)
+                if match is None or match["type"] not in self._asm_vol:
+                    raise RuntimeError(f"{cycle_dir}: unexpected depletable material {m.name!r}")
+                m.volume = self._zone_vol(match["type"])
                 out[m.name] = m
         return out
 
@@ -411,7 +474,8 @@ class CycleRunner:
 
     def _build_per_assembly_mats(self, in_core: dict, cycle: int) -> dict:
         """
-        {material_id: openmc.Material} for every assembly in core this cycle:
+        {material_id: [openmc.Material per axial zone]} for every assembly in
+        core this cycle:
           - cycle-0 assemblies: copy of the zone-default material
           - assemblies fabricated for this cycle: built from fresh_hm_vec
           - everything else: EOC composition from the previous cycle,
@@ -420,15 +484,16 @@ class CycleRunner:
         per_asm: dict = {}
         for mid, entry in in_core.items():
             ref = self._ref_mats[entry.assembly_type]
-            if entry.cycle_loaded == cycle and entry.fresh_hm_vec:
-                per_asm[mid] = _fresh_material(
-                    mid, ref, entry.fresh_hm_vec, self._assembly_vol_cm3
-                )
-            elif cycle == 0:
-                per_asm[mid] = _clone_material(ref, mid, self._assembly_vol_cm3)
-            else:
-                prev_eoc = self._eoc(cycle - 1)
-                per_asm[mid] = _clone_material(prev_eoc[mid], mid, self._assembly_vol_cm3)
+            vol = self._zone_vol(entry.assembly_type)
+            zones = []
+            for name in self._zone_names(mid):
+                if entry.cycle_loaded == cycle and entry.fresh_hm_vec:
+                    zones.append(_fresh_material(name, ref, entry.fresh_hm_vec, vol))
+                elif cycle == 0:
+                    zones.append(_clone_material(ref, name, vol))
+                else:
+                    zones.append(_clone_material(self._eoc(cycle - 1)[name], name, vol))
+            per_asm[mid] = zones
         return per_asm
 
     def _positions_for(self, in_core: dict) -> list[AssemblyPosition]:
@@ -492,11 +557,13 @@ class CycleRunner:
                 "inactive":  prof["inactive"],
             },
             axial=self._axial,
+            pin_lattices=self._pin_lattices,
+            rods=rods_from_types(self._asm_types),
         )
         model.export_to_xml(directory=cycle_dir)
 
         if cycle == 0:
-            boc_hm = _sum_comps(_hm_grams(m) for m in per_asm_mats.values())
+            boc_hm = _sum_comps(_hm_grams(m) for zones in per_asm_mats.values() for m in zones)
             state.add_to_ledger("initial_tru", _tru_g(boc_hm))
             state.add_to_ledger("initial_u", sum(boc_hm.values()) - _tru_g(boc_hm))
 
@@ -508,15 +575,15 @@ class CycleRunner:
         eoc_mats = self._export(cycle_dir, results, -1)
         self._eoc_cache = {cycle: eoc_mats}
         in_core_ids = list(state.in_core)
-        boc_hm = _sum_comps(_hm_grams(boc_mats[mid]) for mid in in_core_ids)
-        eoc_hm = _sum_comps(_hm_grams(eoc_mats[mid]) for mid in in_core_ids)
+        boc_hm = _sum_comps(self._asm_hm_g(boc_mats, mid) for mid in in_core_ids)
+        eoc_hm = _sum_comps(self._asm_hm_g(eoc_mats, mid) for mid in in_core_ids)
         tru_g, ma_frac = compute_tru_metrics(boc_hm)
         cr = _compute_cr(cycle_dir, self.cfg.timesteps)
 
         # ---- Discharge and cooling ------------------------------------------
         ready_for_nfrc, newly_discharged = self.batch_mgr.step(state, cycle)
         for entry in newly_discharged:
-            entry.hm_g = _hm_grams(eoc_mats[entry.material_id])
+            entry.hm_g = self._asm_hm_g(eoc_mats, entry.material_id)
 
         # ---- NFRC: decay, electrorefine, add to U/TRU stocks ----------------
         nfrc = self.cfg.nfrc
@@ -645,6 +712,8 @@ class CycleRunner:
                 "inactive":  prof["inactive"],
             },
             axial=self._axial,
+            pin_lattices=self._pin_lattices,
+            rods=rods_from_types(self._asm_types),
         )
         with openmc.StatePoint(model.run(cwd=str(workdir))) as sp:
             k = sp.keff
@@ -764,14 +833,21 @@ if __name__ == "__main__":
                     help="BOEC k-eff above which a reload halts the run (default: 1.010, T7.4)")
     ap.add_argument("--max-step-days", type=float, default=60.0,
                     help="longest depletion step after the short leading steps (default: 60)")
+    ap.add_argument("--pins", action="store_true", default=None,
+                    help="pin-by-pin fuel bundles (default: the loadout's \"pin_level\", else smeared)")
+    ap.add_argument("--axial-zones", type=int,
+                    help="depletion zones per fuel assembly (default: the loadout's \"axial_zones\", else 1)")
     ap.add_argument("--no-burnup-map", action="store_true",
                     help="skip the per-assembly burnup table and map at the end of the run")
     opts = ap.parse_args()
 
     name = Path(opts.loadout).stem
+    pin_level = opts.pins if opts.pins is not None else load_pin_level(opts.loadout)
+    n_zones = opts.axial_zones or load_axial(opts.loadout).axial_zones
+    detail = ("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
     run_dir = opts.run_dir or (
-        f"runs/{name}__cycles" if opts.profile == "standard"
-        else f"runs/{name}__cycles__{opts.profile}"
+        f"runs/{name}__cycles{detail}" if opts.profile == "standard"
+        else f"runs/{name}__cycles{detail}__{opts.profile}"
     )
     cfg = CycleRunnerConfig(
         cycle_length_days=opts.cycle_days,
@@ -783,6 +859,8 @@ if __name__ == "__main__":
         k_max=opts.k_max,
         max_step_days=opts.max_step_days,
         search_profile=opts.search_profile,
+        pin_level=pin_level,
+        axial_zones=n_zones,
     )
     runner = CycleRunner(loadout_path=opts.loadout, run_dir=run_dir, config=cfg)
     final_state = runner.run(n_cycles=opts.cycles, stop_at_equilibrium=not opts.no_stop)
@@ -792,11 +870,9 @@ if __name__ == "__main__":
     if not opts.no_burnup_map:
         # Post-processing only: a failure here must not look like a failed run
         try:
-            from fuel_cycle.burnup_map import burnup_table, plot_cycle
-            df = burnup_table(Path(run_dir))
+            from fuel_cycle.burnup_map import plot_cycle, write_tables
+            df, _ = write_tables(Path(run_dir))
             out = Path(run_dir) / "burnup"
-            out.mkdir(exist_ok=True)
-            df.to_parquet(out / "burnup.parquet", index=False)
             last = int(df.cycle.max())
             plot_cycle(df, last, out / f"cycle_{last:03d}_burnup.png")
             print(f"Burnup table and cycle-{last} map: {out}/")

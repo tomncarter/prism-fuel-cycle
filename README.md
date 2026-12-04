@@ -153,7 +153,7 @@ docker build -t prism-openmc .                       # first time / after Docker
 ./run_openmc.sh python visualize_geometry.py [loadout]
 ```
 
-`--profile smoke|quick|cycle|standard|production` sets the particle counts and the
+`--profile smoke|quick|cycle|burnup|standard|production` sets the particle counts and the
 depletion schedule (`RUN_PROFILES` in `build_prism_core.py`). Output goes to `runs/` and is
 owned by root, so delete it with `./run_openmc.sh rm -rf runs/<dir>`. Unit tests are in
 `tests/`.

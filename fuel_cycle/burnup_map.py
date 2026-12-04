@@ -8,6 +8,7 @@ Per-assembly burnup for a cycle run, as a table and a core map.
 
 Writes <run>/burnup/:
     burnup.parquet            one row per (cycle, assembly) for every cycle in the run
+    burnup_zones.parquet      one row per (cycle, assembly, axial zone); runs with axial_zones > 1
     cycle_NNN_burnup.png      core map of end-of-cycle burnup for the chosen cycle(s)
 
 Method.  Every fuel and blanket assembly in a cycle run has its own depletable
@@ -17,6 +18,8 @@ depletion_results.h5) is shared among materials in proportion to their fissions,
 taken as the drop in heavy-metal (Z >= 90) atoms over the cycle: a fission
 removes one HM atom, capture and alpha decay do not.  Burnup is that energy over
 the assembly's heavy-metal mass when it was loaded, summed over its cycles.
+With axial depletion zones (materials <assembly>_z<k>) the same is done per
+zone, and the assembly value is the zones' energy over their summed HM.
 """
 from __future__ import annotations
 
@@ -31,7 +34,7 @@ import numpy as np
 import pandas as pd
 
 AVOGADRO = 6.02214076e23
-NAME_RE = re.compile(r"^(?P<type>.+)_q(?P<q>[+-]?\d+)_r(?P<r>[+-]?\d+)_c(?P<c>\d+)$")
+NAME_RE = re.compile(r"^(?P<asm>(?P<type>.+)_q(?P<q>[+-]?\d+)_r(?P<r>[+-]?\d+)_c(?P<c>\d+))(?:_z(?P<z>\d+))?$")
 
 # Sequential single-hue ramp (light -> dark blue) for magnitude
 SEQ_RAMP = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7", "#3987e5",
@@ -94,7 +97,8 @@ def _cycle_table(cycle: int, d: Path) -> pd.DataFrame:
         if not m:
             continue
         rows.append(dict(
-            cycle=cycle, material=name, assembly_type=m["type"],
+            cycle=cycle, material=name, assembly=m["asm"], zone=int(m["z"] or 0),
+            assembly_type=m["type"],
             q=int(m["q"]), r=int(m["r"]), cycle_loaded=int(m["c"]),
             hm_boc_kg=float(a0[i] @ hm_amu) / AVOGADRO / 1000.0,
             hm_eoc_kg=float(a1[i] @ hm_amu) / AVOGADRO / 1000.0,
@@ -109,7 +113,11 @@ def _cycle_table(cycle: int, d: Path) -> pd.DataFrame:
 
 
 def burnup_table(run: Path) -> pd.DataFrame:
-    """One row per (cycle, assembly) with cycle and cumulative end-of-cycle burnup."""
+    """
+    One row per (cycle, depletion material) with cycle and cumulative
+    end-of-cycle burnup.  A material is an assembly, or one axial zone of it;
+    assembly_table() sums zones.
+    """
     cycles = _cycle_dirs(run)
     if not cycles:
         raise SystemExit(f"{run}: no cycle_NNN/ directories with depletion results")
@@ -144,11 +152,40 @@ def burnup_table(run: Path) -> pd.DataFrame:
     def discharged(row):
         if row.cycle < last_cycle:
             return (row.cycle + 1, row.material) not in present
-        return None if in_core_next is None else row.material not in in_core_next
+        return None if in_core_next is None else row.assembly not in in_core_next
 
     df["discharged"] = [discharged(r) for r in df.itertuples()]
     df.insert(0, "run", run.name)
-    return df.sort_values(["cycle", "q", "r"]).reset_index(drop=True)
+    return df.sort_values(["cycle", "q", "r", "zone"]).reset_index(drop=True)
+
+
+def assembly_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Sum axial zones: one row per (cycle, assembly); unchanged for single-zone runs."""
+    if df["zone"].max() == 0:
+        return df.drop(columns=["zone"]).assign(material=df["assembly"])
+    keys = ["run", "cycle", "assembly"]
+    same = ["assembly_type", "q", "r", "cycle_loaded", "core_energy_mwd", "cycle_days",
+            "partial_history", "discharged", "cycles_in_core"]
+    summed = ["hm_boc_kg", "hm_eoc_kg", "fissions", "energy_mwd", "hm_loaded_kg"]
+    out = df.groupby(keys, sort=False).agg({**{c: "first" for c in same}, **{c: "sum" for c in summed}})
+    out = out.reset_index().sort_values(["assembly", "cycle"])
+    out["burnup_cycle_mwd_kg"] = out["energy_mwd"] / out["hm_loaded_kg"]
+    out["burnup_mwd_kg"] = out.groupby("assembly")["burnup_cycle_mwd_kg"].cumsum()
+    out["fima_pct"] = 100.0 * (1.0 - out["hm_eoc_kg"] / out["hm_loaded_kg"])
+    out["material"] = out["assembly"]
+    return out.sort_values(["cycle", "q", "r"]).reset_index(drop=True)
+
+
+def write_tables(run: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Write burnup.parquet (+ burnup_zones.parquet); return (per assembly, per material)."""
+    zones = burnup_table(run)
+    asm = assembly_table(zones)
+    out = run / "burnup"
+    out.mkdir(exist_ok=True)
+    asm.to_parquet(out / "burnup.parquet", index=False)
+    if zones["zone"].max() > 0:
+        zones.to_parquet(out / "burnup_zones.parquet", index=False)
+    return asm, zones
 
 
 def plot_cycle(df: pd.DataFrame, cycle: int, out_png: Path, labels: bool = True) -> None:
@@ -227,10 +264,8 @@ def main():
     opts = ap.parse_args()
 
     run = Path(opts.run_dir)
-    df = burnup_table(run)
+    df, _ = write_tables(run)
     out = run / "burnup"
-    out.mkdir(exist_ok=True)
-    df.to_parquet(out / "burnup.parquet", index=False)
     print(f"  wrote {out / 'burnup.parquet'} ({len(df)} rows, cycles {df.cycle.min()}-{df.cycle.max()})")
 
     cycles = sorted(df.cycle.unique()) if opts.all else [opts.cycle if opts.cycle is not None else df.cycle.max()]

@@ -130,9 +130,9 @@ at once on nodes 0 and 1. Transparent hugepages are already `always` on this hos
 ## Architecture
 
 ### Model tiers
-- **Tier 1 (current)**: Homogenized zones, shared material per assembly type. Fast but no spatial burnup detail.
+- **Tier 1 (done)**: Homogenized zones, shared material per assembly type. Fast but no spatial burnup detail.
 - **Tier 2 (working; benchmarking against Triplett Table II)**: Unique material per assembly, GEMs/control rods, criticality search, equilibrium cycle via `fuel_cycle/`.
-- **Tier 3 (future)**: Pin-level geometry.
+- **Tier 3 (built; first runs in progress)**: Pin-level bundles, axial zones, movable pinned absorbers, shuffling (`fuel_cycle/shuffle.py`), smeared search model (`fuel_cycle/smeared.py`).
 
 ### Core data flow
 
@@ -147,7 +147,7 @@ JSON loadout → core_maps/loader.py → build_prism_core.py → OpenMC XML → 
 3. **`materials/tier1_homog.py`** — All Tier-1 material definitions. Tunable constants (`FISSILE_SCALE`, `PU_HM_INNER/OUTER`, smear fractions) live at the top. `make_materials_from_loadout()` is the primary factory.
 4. **`core_maps/`** — `loader.py` parses JSON loadouts into `AssemblyPosition` objects. `abr_like_assignment.py` provides the default ring-based zoning (397 assemblies, rings 0–11).
 5. **`postprocess.py`** — Reads all `runs/*/` directories, extracts depletion results into 5 Parquet files under `results/`.
-6. **`fuel_cycle/`** — Tier-2 multi-cycle loop, run via `python -m fuel_cycle.cycle_runner`; builds per-assembly models with `build_prism_core.build_model_per_assembly`: `state.py` (persistent cycle JSON), `nfrc.py` (electrorefining + fuel fab), `batch_manager.py` (discharge/cooling/reload scheduling), `cycle_runner.py` (per-cycle orchestration, reload k search), plus `loading_search.py`, `search.py`, `mass_balance.py`, `burnup_map.py`, `vf_sweep.py`. Drivers with no Pu (HALEU, WG-U) can't be reloaded yet (`NotImplementedError` in `CycleRunner._reload`).
+6. **`fuel_cycle/`** — Tier-2 multi-cycle loop, run via `python -m fuel_cycle.cycle_runner`; builds per-assembly models with `build_prism_core.build_model_per_assembly`: `state.py` (persistent cycle JSON), `nfrc.py` (electrorefining + fuel fab), `batch_manager.py` (discharge/cooling/reload scheduling), `cycle_runner.py` (per-cycle orchestration, reload k search), plus `loading_search.py`, `search.py`, `mass_balance.py`, `burnup_map.py`, `vf_sweep.py`. HALEU drivers reload through `reload_mode` `haleu_once_through` / `haleu_to_tru`.
 
 ### JSON loadout format
 

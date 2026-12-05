@@ -9,27 +9,44 @@ fuel) for comparing **fuel cycles** in one reactor design. The questions it answ
   TRU does each reload need, how much external feed, how do minor actinides build up, and
   where does it reach equilibrium?
 - How do different **startup fissile sources** (reactor-grade Pu, weapons-grade Pu, HALEU,
-  down-blended HEU) compare at the same reactivity?
+  down-blended HEU) compare at the same reactivity, and how does a HALEU-started core move
+  to U/TRU recycle (EG23 → EG24)?
+- How much do **pin-level detail**, **axial burnup zones**, **shuffling patterns** and **control
+  rod position** change the conversion ratio and the burnup distribution?
 
 The reference designs are the four PRISM cores of Triplett, Loewen & Dooies, *Nucl.
 Technol.* 178 (2012) 186 (Tables II–III, Fig. 8), with assembly and pin data from
 ANL-AFCI-202 and Till & Chang, *Plentiful Energy*. Sources are listed in `sources/README.md`.
 
-## Fuel cycles modelled
+## Missions
 
-| Loadout | Mission | Triplett CR | Cycle | Driver TRU | Feed vector |
+`missions.json` lists the seven fuel-cycle missions; the status dashboard groups runs by
+them. Each mission's `*_k103` loadout carries a `"fuel_cycle"` block (external feed, reload
+mode, k target, shuffle) that `cycle_runner` uses as its defaults, so a run needs only the
+loadout.
+
+| Mission | Loadout | Triplett CR | Cycle | Startup driver | Reloads |
 |---|---|---|---|---|---|
-| `prism_unf_recycle` | Burn LWR spent-fuel TRU | 0.72 | 12 mo | 18.9 / 22.7 wt% (inner/outer) | LWR SF TRU, 50 MWd/kg, 10-y cooled |
-| `prism_breakeven` | Self-sustaining closed cycle | 1.06 | 23 mo | 21.1 wt% | Reactor-grade Pu |
-| `prism_breeder` | Net fissile production | 1.23 | 23 mo | 20.9 wt% | Reactor-grade Pu |
-| `prism_weapons_pu` | Weapons-Pu disposition | 1.00 | 26 mo | 18.3 wt% | Weapons-grade Pu |
-| `prism_haleu` | HALEU startup (project design) | — | 23 mo | none (16.5 % U-235, Natrium DEMO) | HALEU (19.75 %) + DU |
+| UNF recycle (EG23) | `prism_unf_recycle_k103` | 0.72 | 12 mo | 18.9 / 22.7 wt% TRU (inner/outer) | recovered TRU + LWR SF TRU (50 MWd/kg, 10-y cooled) |
+| Breakeven | `prism_breakeven_k103` | 1.06 | 23 mo | 21.1 wt% TRU | recovered TRU + reactor-grade Pu |
+| Breeder | `prism_breeder_k103` | 1.23 | 23 mo | 20.9 wt% TRU | recovered TRU + reactor-grade Pu |
+| Weapons-Pu consumption | `prism_weapons_pu_k103` | 1.00 | 26 mo | 18.3 wt% TRU | recovered TRU + weapons-grade Pu |
+| Reactor-Pu disposition (project) | `prism_reactor_pu_k103` | — | 12 mo | 15.4 / 18.4 % Pu/HM | recovered TRU + reactor-grade Pu, in the UNF burner core |
+| HALEU once-through (project) | `prism_haleu_once_k103` | — | 23 mo | 15.7 % U-235 | fresh HALEU + DU each reload; discharges stored |
+| HALEU → EG24 (project) | `prism_haleu_eg24_k103` | — | 23 mo | 15.7 % U-235 | all recovered TRU + U, HALEU tops up the U matrix |
 
-Variants:
+The first four are the Triplett, Loewen & Dooies cores. The other three are project designs on
+the same geometry: the reactor-Pu burner is the UNF core fed separated reactor-grade Pu, and both
+HALEU missions use `prism_haleu` (below).
+
+Other loadouts:
 
 - **`*_k103`**: the same core with the driver TRU fraction searched so the fresh core has
   BOC k-eff = 1.03 (`fuel_cycle.loading_search`). The searched scale is recorded in the
   file's `loading_search` block.
+- **`*_rods`, `prism_breakeven_rods_ib25*` / `_ib17*`**: the breakeven core with movable
+  pinned absorbers, in the current internal-blanket layout and two alternatives (see
+  [Core geometry](#core-geometry)).
 - **`prism_cr072`**: the UNF core with all absorbers inserted; use it with
   `prism_unf_recycle` to compute rod worth.
 - **`abr1000_breakeven`**: ABR-1000-style three-zone core with no blankets.
@@ -76,11 +93,18 @@ uranium-only core, `loading_search` scales the enriched share of the blend (the
 At 16.5 % the fresh core has BOC k ≈ 1.05 (`quick`). The search to k = 1.03 lands at
 15.7 % (`prism_haleu_k103`), well under the 19.75 % ceiling.
 
-`prism_haleu` can't go through `fuel_cycle.cycle_runner` yet. A reload's TRU fraction is
-the startup fraction times the search scale, which is zero for a U-only driver. The runner
-therefore stops at the first reload with `NotImplementedError`
-(`CycleRunner._reload`). Supporting it needs a HALEU-to-TRU transition reload, made of
-recovered TRU plus external enriched U, which the code doesn't have.
+HALEU cores reload through two reload modes (`--reload-mode`, or `reload_mode` in the
+loadout's `fuel_cycle` block):
+
+- **`haleu_once_through`**: every reload is HALEU + DU, and the search sets the HALEU share
+  of the U matrix. Discharged fuel goes to storage (the `stored` ledger entry) and is not
+  reprocessed.
+- **`haleu_to_tru`**: each reload takes all the recovered TRU and recovered U, and HALEU tops
+  up the U matrix. One search knob `x` covers the whole transition: `x ≤ 1` uses that fraction
+  of the TRU stock with no HALEU, and `x > 1` uses all of it plus HALEU. As bred TRU builds up,
+  the HALEU need falls toward zero (EG24).
+
+Both modes are unit-tested but have not run a full cycle yet.
 
 ## Closed fuel cycle
 
@@ -96,14 +120,26 @@ fresh fuel ◀── fabrication ◀── NFRC pyroprocessing ◀── in-vess
 ```
 
 - **Per-assembly depletion.** Every fuel and blanket assembly has its own material,
-  named by lattice slot and load cycle (e.g. `inner_fuel_q+1_r-2_c004`).
+  named by the lattice slot it was loaded in and its load cycle (e.g.
+  `inner_fuel_q+1_r-2_c004`). With axial zones each assembly has one material per zone
+  (`_z0` bottom … `_z4` top).
+- **Geometry detail** (`--pins`, `--axial-zones N`): smeared or pin-by-pin bundles, and 1 or
+  more axial depletion zones. A run directory keeps one choice (`model_detail.json`).
 - **Batch management** (`batch_manager.py`): driver and blanket residence times, discharge,
-  and the cooling queue.
+  and the cooling queue. Startup ages are dealt per 3-fold symmetry group.
+- **Shuffling** (`shuffle.py`, `--shuffle`): `in_place` (the default; fresh fuel goes into the
+  vacated slot), `out_in`, `low_leakage` or `flatten` (the most reactive assemblies go to the
+  coolest slots). Drivers move within their own zone, a whole 120° symmetry group at a time.
+  Each refuelling is written to `cycle_NNN/shuffle.json`, and `shuffle_map.py` draws it.
 - **Reprocessing and fabrication** (`nfrc.py`): recovers U and all TRU together, with no
   separate Pu stream, and fabricates fresh U-TRU-Zr from the recovered stock. External
   makeup uses `--external-feed reactor_grade | weapons_grade | lwr_sf_tru`.
-- **Reload search**: each reload's TRU fraction is searched to the BOEC k target
-  (`--k-target`). The run stops if a reload exceeds `--k-max`.
+- **Reload search**: each reload's loading (TRU fraction, or HALEU share) is searched to the
+  BOEC k target (`--k-target`). The run stops if a reload exceeds `--k-max`. Pin-level runs
+  search on a smeared copy of the same core (`smeared.py`, atoms conserved) and correct the
+  target by the measured pin-vs-smeared bias, about +150 to +250 pcm at BOC.
+- **Reload modes** (`--reload-mode`): `tru`, `haleu_once_through`, `haleu_to_tru`; see
+  [HALEU testing](#haleu-testing).
 - **Bookkeeping**: the state is saved to `cycle_state.json` after every cycle, so a run can
   be restarted. `mass_balance.py` checks heavy-metal closure across the whole system, and
   `burnup_map.py` writes per-assembly burnup tables and maps.
@@ -118,8 +154,10 @@ Triplett, discharge burnup, cooling time, Doppler, etc.) are in
 Everything runs in the `prism-openmc` Docker image (OpenMC v0.15.3) through
 `./run_openmc.sh`. It uses ENDF/B-VIII.0 at operating temperature, mounted from
 `/opt/data/openmc/{xs,chain}`. Each container is pinned to one NUMA node (24 cores /
-48 threads). `NUMA_NODE=0|1` picks the node (default 0), and `THREADS=n` overrides the
-thread count. Two jobs can run side by side:
+48 threads), minus `RESERVE_CORES` (default 2) physical cores per node kept free for the OS and
+the dashboard, so a job gets 44 threads. `NUMA_NODE=0|1` picks the node (default 0),
+`RESERVE_CORES=0` gives the whole node, and `THREADS=n` overrides the thread count. Two jobs
+can run side by side:
 
 ```bash
 NUMA_NODE=0 ./run_openmc.sh python -m fuel_cycle.cycle_runner ... &
@@ -136,9 +174,21 @@ docker build -t prism-openmc .                       # first time / after Docker
 # Fresh-core loading search to a target k
 ./run_openmc.sh python -m fuel_cycle.loading_search core_loadouts/prism_breakeven.json --k-target 1.03
 
-# Multi-cycle closed fuel cycle
+# Multi-cycle closed fuel cycle (feed, reload mode and k target come from the loadout)
 ./run_openmc.sh python -m fuel_cycle.cycle_runner core_loadouts/prism_breakeven_k103.json \
-    --profile cycle --k-target 1.03 --cycles 20
+    --profile cycle --cycles 20 [--shuffle low_leakage]
+# Pin-level bundles + 5 axial zones on the 100 pcm burnup profile
+./run_openmc.sh python -m fuel_cycle.cycle_runner core_loadouts/prism_unf_recycle_k103.json \
+    --pins --axial-zones 5 --profile burnup --max-step-days 90
+
+# Per-cycle views of a run
+./run_openmc.sh python -m fuel_cycle.burnup_map runs/<run> [--cycle N | --all]
+./run_openmc.sh python -m fuel_cycle.power_burnup runs/<run> [--cycle N] [--assembly q+1,r-2]
+./run_openmc.sh python -m fuel_cycle.shuffle_map runs/<run> [--cycle N] [--compare runs/<other>]
+./run_openmc.sh python -m fuel_cycle.mass_balance runs/<run> <loadout>
+
+# Control-rod worth (movable pinned absorbers)
+./run_openmc.sh python -m fuel_cycle.rod_worth core_loadouts/prism_breakeven_k103_rods.json [--bank]
 
 # Fresh-fuel comparison matrix
 ./run_fuel_tests.sh quick [--deplete]
@@ -147,16 +197,34 @@ docker build -t prism-openmc .                       # first time / after Docker
 ./run_openmc.sh python -m fuel_cycle.vf_sweep run core_loadouts/prism_breeder.json
 ./run_openmc.sh python -m fuel_cycle.vf_sweep summarize
 
-# Results, burnup maps, geometry figures
+# Results, geometry figures
 ./run_openmc.sh python postprocess.py
-./run_openmc.sh python -m fuel_cycle.burnup_map runs/<run> [--cycle N | --all]
 ./run_openmc.sh python visualize_geometry.py [loadout]
 ```
 
 `--profile smoke|quick|cycle|burnup|standard|production` sets the particle counts and the
-depletion schedule (`RUN_PROFILES` in `build_prism_core.py`). Output goes to `runs/` and is
-owned by root, so delete it with `./run_openmc.sh rm -rf runs/<dir>`. Unit tests are in
-`tests/`.
+depletion schedule (`RUN_PROFILES` in `build_prism_core.py`). `burnup` (50 inactive + 50
+active batches of 100,000) targets the ~100 pcm usually accepted for depletion. Spectra use
+the ECCO-33 group structure. Output goes to `runs/` and is owned by root, so delete it with
+`./run_openmc.sh rm -rf runs/<dir>`. Unit tests are in `tests/`
+(`./run_openmc.sh python -m pytest -q tests/`).
+
+### Status dashboard
+
+`status_dashboard.py` serves a live page on port 8050. It shows:
+
+- each NUMA node's CPU load and memory bandwidth (memory bandwidth needs `perf`; the page
+  shows the one-time setup);
+- the running containers, with their log tails;
+- every run's progress, ETA, k / CR / discharge-burnup history and test chips (T1.1, T1.2,
+  T1.4, T2.1, T2.2, T5.1, T7.1, T7.4), grouped by mission.
+
+It uses only the standard library and runs on the host, not in Docker. To run it permanently,
+install `deploy/prism-dashboard.service` as a systemd user unit (steps in the file).
+
+```bash
+python3 status_dashboard.py --serve --host 0.0.0.0     # or the systemd unit
+```
 
 ## Code layout
 
@@ -169,8 +237,12 @@ core_loadouts/*.json     one file per core and fuel cycle
 core_maps/               JSON loader, ring/override expansion, count checks
 geometry/                assembly + vessel dimensions, hex lattice
 materials/tier1_homog.py fuel/blanket/structure materials, Pu/TRU/U vectors, pin designs
-fuel_cycle/              cycle runner, batch manager, NFRC, loading search, mass balance,
-                         burnup maps, VF sweep
+fuel_cycle/              cycle runner, batch manager, shuffle planner + map, NFRC, loading
+                         search, smeared search model, mass balance, burnup / power-burnup
+                         maps, rod worth, VF sweep
+missions.json            the seven missions and their Triplett targets
+status_dashboard.py      live machine + run + test status page (host, stdlib only)
+deploy/                  systemd user unit for the dashboard
 postprocess.py           runs/ → results/*.parquet (keff, inventories, tallies, spectra, metadata)
 notebooks/               analysis notebooks reading results/
 article/                 draft paper
@@ -179,29 +251,57 @@ article/                 draft paper
 ## Core geometry
 
 These figures show the breeder core (`prism_breeder`). Regenerate them with
-`visualize_geometry.py`, which writes to `figures/geometry/<loadout>/`.
+`visualize_geometry.py`, which writes to `figures/geometry/<loadout>/` (not tracked); the copies shown here live in `docs/img/`.
 
 | Breeder (CR 1.23) | UNF recycle (CR 0.72), cf. Triplett 2012 Fig. 8 |
 |---|---|
-| ![Breeder core map](figures/geometry/prism_breeder/core_map.png) | ![UNF recycle core map](figures/geometry/prism_unf_recycle/core_map.png) |
+| ![Breeder core map](docs/img/prism_breeder_core_map.png) | ![UNF recycle core map](docs/img/prism_unf_recycle_core_map.png) |
 
 | 3-D cutaway (sodium, vessel, plena hidden) | Absorber, GEM and source columns |
 |---|---|
-| ![Breeder solid ray trace](figures/geometry/prism_breeder/raytrace_solid_cutaway.png) | ![Breeder wireframe ray trace](figures/geometry/prism_breeder/raytrace_wireframe.png) |
+| ![Breeder solid ray trace](docs/img/prism_breeder_raytrace_solid_cutaway.png) | ![Breeder wireframe ray trace](docs/img/prism_breeder_raytrace_wireframe.png) |
 
-![Breeder axial slice](figures/geometry/prism_breeder/yz_axial.png)
+![Breeder axial slice](docs/img/prism_breeder_yz_axial.png)
 
-Assemblies are homogenised: each one is a sodium gap, an HT9 duct, and one smeared interior
-material. The interior volume fractions come from the pin design (`PIN_DESIGNS`:
-ANL-AFCI-202 driver/blanket designs and Till & Chang Table 14-3). Individual pins are not
-modelled yet.
+Each assembly is a sodium gap, an HT9 duct and an interior. In the default (smeared) model
+the interior is one homogenised material, with volume fractions from the pin design
+(`PIN_DESIGNS`: ANL-AFCI-202 driver/blanket designs and Till & Chang Table 14-3). With
+`--pins` the interior is an explicit hexagonal pin bundle (slug, bond sodium, HT9 cladding,
+wire-wrapped coolant). The pin count and OD are set per assembly type (`"pin_design":
+"p217_d0.85"` or a named design), and the pitch is fitted to the duct. Named ANL designs keep
+the same heavy-metal loading in both models. Till & Chang designs don't fit this duct at pin
+level.
 
-![Assembly close-up](figures/geometry/prism_breeder/xy_assembly_zoom.png)
+![Assembly close-up](docs/img/prism_breeder_xy_assembly_zoom.png)
 
 All four Triplett cores have 391 assemblies (Table III): 9 control, 3 ultimate shutdown,
-1 source, 6 GEMs, 114 reflector and 66 shield, at the Fig. 8 positions, with absorbers
-withdrawn. Triplett publishes a map only for the UNF core, so where the 42 internal
-blankets go in the other three (rings 1, 2 and 4) is our own choice.
+1 source, 6 GEMs, 114 reflector and 66 shield, at the Fig. 8 positions. The rod positions are
+fixed by the vessel-head actuators.
+
+**Absorbers.** A type with an `"absorber"` entry becomes a movable pinned absorber. A fixed outer
+duct holds a moving inner duct (sodium follower, B4C pin bundle, plenum), positioned with
+`Cell.translation` by `"insertion"`. The designs are **assumed**, since there are no PRISM
+absorber data in `sources/`:
+
+| Design | Pins | Pin OD (cm) | B4C share of the duct interior |
+|---|---|---|---|
+| `control_37` (control) | 37 | 1.85 | 38 % |
+| `shutdown_19` (ultimate shutdown) | 19 | 2.90 | 51 % |
+
+Both use natural boron at 92 % of theoretical density. Withdrawn-core bank worths in the
+breakeven core are about 5,000 pcm for control and 600 pcm for shutdown (`fuel_cycle.rod_worth`).
+
+**Internal blankets.** Triplett publishes a map only for the UNF core, so where the 42 internal
+blankets go in the other three cores is our own choice: rings 1, 2 and 4. That layout leaves
+the ring-3 shutdown rods with little worth (565 pcm). Two alternatives give them enough to shut
+the core down alone (quick profile, `core_loadouts/prism_breakeven_rods_ib*.json`):
+
+| Layout (internal blankets) | Pu/HM for k = 1.03 | Shutdown worth (pcm) |
+|---|---|---|
+| Rings 2 and 5 | 24.3 % | 3,256 |
+| Ring 1 and ring 7 | 17.3 % | 4,630 |
+
+The layout is still open for the breakeven, breeder and weapons-Pu cores.
 
 ## Loadout format
 
@@ -239,10 +339,35 @@ blankets go in the other three (rings 1, 2 and 4) is our own choice.
 | Tier | Description | Status |
 |---|---|---|
 | 1 | Homogenised assemblies, Triplett core layouts, rods/GEMs placed | Done |
-| 2 | Per-assembly depletion, batch reloads, NFRC recycle, reload k search, equilibrium | Working; benchmarking against Triplett Table II |
-| 3 | Pin-level geometry (heterogeneity effect on CR and Doppler) | Planned |
+| 2 | Per-assembly depletion, batch reloads, NFRC recycle, reload k search, equilibrium | Working; 20-cycle smeared runs done for the four Triplett missions |
+| 3 | Pin-level bundles, axial depletion zones, movable pinned absorbers, shuffling, HALEU / reactor-Pu missions | Built and unit-tested; first pin-level burnup-profile runs (UNF recycle, breeder) in progress |
 
-All results are provisional until the Triplett benchmarks (CR, TRU wt%, discharge burnup)
-pass. Runs made before 2026-11-01 used room-temperature (293.6 K) cross sections, and runs
-made before 2026-11-15 used a hex frame that put rods, GEMs and notches in the wrong
-lattice slots.
+**Benchmarks against Triplett Table II**, from the 20-cycle smeared `cycle`-profile runs (k target
+1.03; mean of the last 3 cycles). The status dashboard keeps these current.
+
+| Mission | CR (target, ±5 %) | Avg discharge burnup, MWd/kg (target, ±5) |
+|---|---|---|
+| UNF recycle | 0.837 (0.72) — fail, +16 % | 76.6 (87.5) — fail |
+| Breakeven | 1.129 (1.06) — fail, +6.5 % | 124.9 (106.3) — fail |
+| Breeder | 1.179 (1.23) — pass, −4.1 % | 106.3 (106.3) — pass |
+| Weapons-Pu | 1.114 (1.00) — fail, +11 % | 135.9 (106.3) — fail |
+
+None of these runs reached the 3-cycle equilibrium test (T7.1), and the `cycle` profile's
+~150 pcm k uncertainty is far above the 15 pcm of T5.1. All runs so far used `in_place`
+reloading. Discharge burnup in the UNF core ranges from 44 to 100 MWd/kg (ring 8 against
+ring 1). The shuffling patterns are meant to narrow that spread, and the pin-level runs show
+what heterogeneity does to CR.
+
+Next:
+
+- shuffling A/B runs (in place vs low-leakage vs out-in);
+- a rod insertion programme (bank moved to hold k = 1 through each cycle, on the smeared
+  search model);
+- axial TRU zoning to flatten axial burnup;
+- the HALEU missions' first full cycles;
+- an internal-blanket layout decision for the non-UNF cores.
+
+All results are provisional until the Triplett benchmarks pass. Runs made before 2026-11-01
+used room-temperature (293.6 K) cross sections. Runs made before 2026-11-15 used a hex frame
+that put rods, GEMs and notches in the wrong lattice slots. Runs made before 2026-12-04 used
+an asymmetric startup stagger and ad-hoc 7-group spectrum bins.

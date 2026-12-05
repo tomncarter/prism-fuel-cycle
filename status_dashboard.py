@@ -177,7 +177,9 @@ def _cycle_run_dir(args: list[str]) -> str | None:
     pins = "--pins" in rest or bool(doc.get("pin_level"))
     zones = int(_opt(rest, "--axial-zones") or doc.get("axial_zones", 1))
     profile = _opt(rest, "--profile") or "standard"
-    detail = ("__pins" if pins else "") + (f"__z{zones}" if zones > 1 else "")
+    shuffle = _opt(rest, "--shuffle") or doc.get("fuel_cycle", {}).get("shuffle", "in_place")
+    detail = (("__pins" if pins else "") + (f"__z{zones}" if zones > 1 else "")
+              + ("" if shuffle == "in_place" else f"__sh-{shuffle}"))
     name = Path(loadout).stem
     return f"{name}__cycles{detail}" + ("" if profile == "standard" else f"__{profile}")
 
@@ -605,17 +607,54 @@ def run_block(r: dict, targets: dict, open_: bool) -> str:
     return (f'<details{" open" if open_ else ""}><summary>{"".join(head)}</summary>{"".join(body)}</details>')
 
 
-def queue_section() -> str:
-    """Queued / running / last-24 h jobs from queue/queue.json (written by jobq.py)."""
+def finished_jobs(doc: dict | None, run_names: set[str]) -> list[dict]:
+    """Done queue jobs whose output isn't already shown as a cycle run (newest first)."""
+    out = []
+    for j in (doc or {}).get("jobs", []):
+        if j["state"] != "done":
+            continue
+        rd = j.get("run_dir") or (j["name"] if (RUNS / j["name"]).is_dir() else None)
+        if rd and rd in run_names:
+            continue                  # its run dir has a full run block already
+        out.append(dict(j, out_dir=rd if rd and (RUNS / rd).is_dir() else None,
+                        loadouts={Path(a).stem for a in j["argv"] if a.endswith(".json")}))
+    out.sort(key=lambda j: j.get("ended_at", ""), reverse=True)
+    return out
+
+
+def job_block(j: dict) -> str:
+    where = "cloud " + j.get("machine", "") if j.get("backend") == "cloud" else f"node {j.get('node_used')}"
+    ended = datetime.fromisoformat(j["ended_at"]).timestamp()
+    took = ended - datetime.fromisoformat(j["started_at"]).timestamp() if j.get("started_at") else None
+    head = [f'<span class="rn mono">{esc(j["name"])}</span>', chip("pass", "done"),
+            f'<span class="sub">queue job #{j["id"]} · {esc(where)} · took {dur(took)} · finished {ago(ended)}</span>']
+    body = [f'<div class="sub">command <code>{esc(" ".join(j["argv"]))}</code></div>']
+    if j.get("out_dir"):
+        body.append(f'<div class="sub">output <code>runs/{esc(j["out_dir"])}</code></div>')
+    if j.get("log"):
+        body.append(f'<div class="sub" style="margin-top:6px">log <code>{esc(j["log"])}</code></div>'
+                    f'<pre class="tail mono">{esc(chr(10).join(log_tail(str(ROOT / j["log"]))))}</pre>')
+    return f'<details><summary>{"".join(head)}</summary>{"".join(body)}</details>'
+
+
+def load_queue() -> dict | None:
     try:
-        doc = json.loads((ROOT / "queue" / "queue.json").read_text())
+        return json.loads((ROOT / "queue" / "queue.json").read_text())
     except (OSError, ValueError):
+        return None
+
+
+def queue_section(doc: dict | None) -> str:
+    """Waiting / running jobs, plus failed or cancelled ones from the last 24 h, from
+    queue/queue.json (written by jobq.py).  Finished jobs move to their mission / Other runs."""
+    if doc is None:
         return "<h2>Job queue</h2><p class='empty'>No queue yet (python3 jobq.py add -- …).</p>"
     paused = (ROOT / "queue" / "PAUSED").exists()
     by_id = {j["id"]: j for j in doc["jobs"]}
     recent = time.time() - 86400
     rows = [j for j in doc["jobs"] if j["state"] in ("queued", "held", "running")
-            or (j.get("ended_at") and datetime.fromisoformat(j["ended_at"]).timestamp() > recent)]
+            or (j["state"] in ("failed", "cancelled") and j.get("ended_at")
+                and datetime.fromisoformat(j["ended_at"]).timestamp() > recent)]
     look = {"running": ("running", "running"), "queued": ("pending", "queued"), "held": ("na", "held"),
             "done": ("pass", "done"), "failed": ("fail", "failed"), "cancelled": ("stopped", "cancelled")}
     out = ["<h2>Job queue" + (" " + chip("stopped", "paused") if paused else "") + "</h2>"]
@@ -626,18 +665,22 @@ def queue_section() -> str:
         note = ""
         if j["state"] == "queued":
             deps = [by_id[d] for d in j.get("after", []) if d in by_id]
-            if j.get("target", "local") != "local":
-                note = f"waiting for {j['target']} backend"
-            elif any(d["state"] in ("failed", "cancelled") for d in deps):
+            if any(d["state"] in ("failed", "cancelled") for d in deps):
                 note = "a dependency did not finish"
             elif any(d["state"] != "done" for d in deps):
                 note = "after " + ", ".join(f"#{d['id']}" for d in deps if d["state"] != "done")
+            elif paused:
+                note = "paused"
+            elif j.get("target", "local") == "cloud":
+                note = j.get("note") or "waiting for a cloud VM slot"
             else:
-                note = "paused" if paused else "waiting for a free node"
+                note = "waiting for a free node"
         elif j["state"] == "running":
             note = f"up {dur(time.time() - datetime.fromisoformat(j['started_at']).timestamp())}"
+            if j.get("instance"):
+                note += f" · {j['instance']} ({j.get('machine', '')}, spot)"
         elif j["state"] == "failed":
-            note = f"exit {j.get('exit_code')}"
+            note = f"exit {j.get('exit_code')}" + (f": {j['note']}" if j.get("note") else "")
         st, label = look.get(j["state"], ("na", j["state"]))
         node = j.get("node_used", j.get("node", "any"))
         out.append(f"<tr><td class='num'>{j['id']}</td><td>{chip(st, label)}</td><td>{esc(node)}</td>"
@@ -685,6 +728,17 @@ def build_html(refresh: int | None = None) -> str:
     out.append(f"<div class='tile'><div class='l'>Disk (project volume)</div><div class='v'>{sysinfo['disk_free']:.0f} GiB free</div>"
                f"<div class='bar'><span style='width:{100 * dused / sysinfo['disk_total']:.0f}%'></span></div></div>")
     out.append(f"<div class='tile'><div class='l'>Load average 1/5/15 min</div><div class='v'>{' / '.join(sysinfo['load'])}</div></div>")
+    bk = _read_json(ROOT / "logs" / "backup_status.json")   # written by backup_nas.sh
+    if bk:
+        t = datetime.fromisoformat(bk["time"]).timestamp()
+        stale = time.time() - t > 36 * 3600
+        st = "fail" if bk["state"] != "ok" else ("pending" if stale else "pass")
+        out.append(f"<div class='tile'><div class='l'>NAS backup</div><div class='v'>{ago(t)}</div>"
+                   f"<div>{chip(st, bk['state'] if not stale or bk['state'] != 'ok' else 'stale')}</div>"
+                   f"<div class='l' style='margin-top:6px'>{esc(bk['message'])} · {dur(bk.get('seconds'))}</div></div>")
+    else:
+        out.append("<div class='tile'><div class='l'>NAS backup</div><div class='v'>never</div>"
+                   "<div class='l'>./backup_nas.sh · prism-backup.timer</div></div>")
     out.append("</div>")
     if not sysinfo["bw_available"]:
         out.append(f"<p class='sub'>{esc(BW_HELP)}</p>")
@@ -701,7 +755,9 @@ def build_html(refresh: int | None = None) -> str:
         out.append("<p class='empty'>No OpenMC containers running.</p>")
 
     # ---- job queue (jobq.py)
-    out.append(queue_section())
+    qdoc = load_queue()
+    out.append(queue_section(qdoc))
+    fin = finished_jobs(qdoc, {r["name"] for r in runs})
 
     # ---- missions
     out.append("<h2>Missions</h2>")
@@ -710,24 +766,30 @@ def build_html(refresh: int | None = None) -> str:
         stem = Path(m["loadout"]).stem
         mine = [r for r in runs if r["name"].startswith(stem + "__")]
         claimed.update(r["name"] for r in mine)
+        my_jobs = [j for j in fin if j["id"] not in claimed
+                   and ((j["out_dir"] or j["name"]).startswith(stem + "__") or stem in j["loadouts"])]
+        claimed.update(j["id"] for j in my_jobs)
         exists = (ROOT / m["loadout"]).exists()
         status = ("running" if any(r["status"] == "running" for r in mine)
-                  else "no runs" if not mine else "")
+                  else "no runs" if not (mine or my_jobs) else "")
         out.append(f"<div class='mission'><h3>{esc(m['label'])} "
                    + (chip("running") if status == "running" else "") + "</h3>"
                    f"<div class='lo mono'>{esc(m['loadout'])}" + ("" if exists else " — loadout missing") + "</div>")
-        if not mine:
+        if not (mine or my_jobs):
             out.append("<p class='empty'>No cycle runs yet.</p>")
         mine.sort(key=lambda r: (r["status"] != "running", -r["last_mtime"]))
         for i, r in enumerate(mine):
             out.append(run_block(r, m["targets"], open_=(r["status"] == "running" or (i == 0 and len(mine) == 1))))
+        out.extend(job_block(j) for j in my_jobs)
         out.append("</div>")
 
     others = [r for r in runs if r["name"] not in claimed]
-    if others:
+    other_jobs = [j for j in fin if j["id"] not in claimed]
+    if others or other_jobs:
         out.append("<h2>Other runs</h2><div class='mission'>")
         for r in others:
             out.append(run_block(r, {}, open_=r["status"] == "running"))
+        out.extend(job_block(j) for j in other_jobs)
         out.append("</div>")
     out.append("<p class='sub'>Tests: T1.1 BOEC k within ±200 pcm of the reload target · T1.2 EOEC k ≥ 1 (2σ, last 3) · "
                "T1.4 CR within ±5% of Triplett (mean of last 3) · T2.1 avg discharge burnup ±5 MWd/kg · "

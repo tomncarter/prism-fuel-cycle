@@ -1,0 +1,14 @@
+# Nightly NAS backup (backup_nas.sh), started by prism-backup.timer.  Install:
+#   cp deploy/prism-backup.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-backup.timer
+#   systemctl --user start prism-backup      # run one now
+# Needs the reactor-backup share in /etc/fstab (x-systemd.automount at /mnt/reactor-backup).
+[Unit]
+Description=Back up PRISM runs/results/logs and cloud jobs to the NAS
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/prism-fuel-cycle
+ExecStart=/bin/bash -c 'exec %h/prism-fuel-cycle/backup_nas.sh >> %h/prism-fuel-cycle/logs/backup_nas.log 2>&1'
+Nice=10
+IOSchedulingClass=idle

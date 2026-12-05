@@ -20,7 +20,7 @@ Electrorefiner physics (simplified):
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # ---------------------------------------------------------------------------
 # Element classification
@@ -166,13 +166,14 @@ class FabricationResult:
     from_u_stock: dict     # {nuclide: grams} drawn from recovered U
     from_makeup_u: dict    # {nuclide: grams} of fresh DU/NU
     from_external: dict    # {nuclide: grams} of external fissile feed (startup / shortfall)
+    from_enriched_u: dict = field(default_factory=dict)  # {nuclide: grams} of external enriched U (HALEU)
 
     @property
     def total_g(self) -> float:
         return sum(
             sum(d.values()) for d in (
                 self.from_tru_stock, self.from_u_stock,
-                self.from_makeup_u, self.from_external,
+                self.from_makeup_u, self.from_external, self.from_enriched_u,
             )
         )
 
@@ -186,6 +187,8 @@ def fabricate(
     makeup_u_vec: dict,
     external_vec: dict,
     recycle_u: bool = False,
+    enriched_u_vec: dict | None = None,
+    enriched_u_frac: float = 0.0,
 ) -> FabricationResult:
     """
     Fabricate a batch of identical fresh assemblies at a target TRU/HM atom
@@ -197,6 +200,8 @@ def fabricate(
     what is drawn; whatever TRU is left over is the surplus.
 
     makeup_u_vec / external_vec: {nuclide: atom fraction} isotopic vectors.
+    enriched_u_vec / enriched_u_frac: that atom fraction of the U matrix is
+    external enriched U (HALEU); recovered U and makeup U fill the rest.
     """
     total_mol = n_assemblies * hm_mol_per_assembly
     tru_mol = tru_hm_frac * total_mol
@@ -205,6 +210,11 @@ def fabricate(
     from_tru, tru_short = _draw(tru_stock, tru_mol)
     from_ext = _grams_from_vec(external_vec, tru_short)
 
+    from_enr: dict = {}
+    if enriched_u_vec and enriched_u_frac > 0.0:
+        from_enr = _grams_from_vec(enriched_u_vec, enriched_u_frac * u_mol)
+        u_mol *= 1.0 - enriched_u_frac
+
     from_u: dict = {}
     u_short = u_mol
     if recycle_u:
@@ -212,7 +222,7 @@ def fabricate(
     from_makeup = _grams_from_vec(makeup_u_vec, u_short)
 
     moles: dict[str, float] = {}
-    for part in (from_tru, from_ext, from_u, from_makeup):
+    for part in (from_tru, from_ext, from_enr, from_u, from_makeup):
         for nuc, g in part.items():
             moles[nuc] = moles.get(nuc, 0.0) + g / atomic_mass(nuc)
     total = sum(moles.values())
@@ -224,6 +234,7 @@ def fabricate(
         from_u_stock=from_u,
         from_makeup_u=from_makeup,
         from_external=from_ext,
+        from_enriched_u=from_enr,
     )
 
 
@@ -269,9 +280,9 @@ def _draw(stock: dict, mol: float) -> tuple[dict, float]:
 
 def _grams_from_vec(vec: dict, mol: float) -> dict:
     """{nuclide: grams} for `mol` moles of material with atom-fraction vector vec."""
-    if mol <= 0.0:
-        return {}
     s = sum(vec.values())
+    if mol <= 1e-12 or s <= 0.0:
+        return {}
     return {n: mol * f / s * atomic_mass(n) for n, f in vec.items() if f > 0.0}
 
 

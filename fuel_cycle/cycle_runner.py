@@ -53,13 +53,15 @@ from core_maps.loader import load_axial, load_core, load_pin_level, AssemblyPosi
 from build_prism_core import build_model_per_assembly, RUN_PROFILES, CHAIN_FILE, POWER_MWth
 from geometry.absorbers import rods_from_types
 from geometry.params import AssemblyGeom
-from materials.tier1_homog import make_materials_from_loadout, pin_lattice_for, PU_VECTORS
+from materials.tier1_homog import make_materials_from_loadout, pin_lattice_for, PU_VECTORS, U_VECTORS
 from fuel_cycle.state import CycleState, InCoreEntry, CycleRecord, assembly_id
 from fuel_cycle.nfrc import (
     NFRCConfig, HEAVY_METAL_ELEMENTS, TRU_ELEMENTS,
-    nuclide_element, electrorefine, decay, fabricate, compute_tru_metrics,
+    nuclide_element, electrorefine, decay, fabricate, compute_tru_metrics, atomic_mass,
 )
 from fuel_cycle.batch_manager import BatchConfig, BatchManager
+from fuel_cycle.smeared import Smearer
+from fuel_cycle.shuffle import STRATEGIES, apply_plan, plan_shuffle, symmetric_stagger
 from fuel_cycle.search import DRIVER_UNIVERSES, secant_search
 
 
@@ -73,6 +75,17 @@ FISSILE_NUCLIDES = ("U235", "Pu239", "Pu241")
 # Depletable fuel material: <type>_q<q>_r<r>_c<cycle loaded>[_z<axial zone>]
 MATERIAL_RE = re.compile(r"^(?P<type>.+)_q[+-]?\d+_r[+-]?\d+_c\d+(?:_z(?P<zone>\d+))?$")
 AVOGADRO = 6.02214076e23
+
+# How fresh drivers are fabricated at each reload (CycleRunnerConfig.reload_mode)
+#   tru                 TRU/HM = startup fraction x scale; recovered TRU first, external
+#                       feed for the shortfall (Pu and UNF-TRU missions)
+#   haleu_once_through  no reprocessing: discharged fuel goes to storage; fresh drivers are
+#                       HALEU + DU with HALEU fraction = startup fraction x scale
+#   haleu_to_tru        HALEU startup moving to U/TRU recycle (EG24): every reload takes the
+#                       recovered TRU, HALEU tops up the U matrix.  One knob x:
+#                       x <= 1 uses x of the available TRU and no HALEU;
+#                       x >= 1 uses all of it plus HALEU fraction (x - 1) x startup fraction
+RELOAD_MODES = ("tru", "haleu_once_through", "haleu_to_tru")
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +117,14 @@ class CycleRunnerConfig:
     # NFRC (external feed defaults to reactor-grade Pu)
     nfrc: NFRCConfig = field(default_factory=NFRCConfig)
 
+    # Reload fabrication (RELOAD_MODES); enriched_u_feed is a U_VECTORS key
+    reload_mode: str = "tru"
+    enriched_u_feed: str = "haleu"
+    max_tru_frac: float = 0.35             # TRU/HM ceiling of a fresh driver
+
+    # Loading pattern at each refuelling (fuel_cycle.shuffle.STRATEGIES); drivers only
+    shuffle: str = "in_place"
+
     # Reload fissile search: each reload's driver TRU fraction is set so the
     # next cycle's BOEC k-eff hits k_target (T1.1); above k_max the run halts (T7.4)
     search_reload: bool = True
@@ -112,6 +133,9 @@ class CycleRunnerConfig:
     search_profile: str = "quick"
     search_tol_pcm: float = 100.0
     search_max_iter: int = 8
+    # Pin-level runs: "smeared" searches on a homogenised copy of the same core (fast; the
+    # pin/smeared k bias is measured each cycle and taken off the target), "same" on the pin model
+    search_model: str = "smeared"
 
     # Convergence (T7.1 / T7.3)
     equilibrium_window: int = 3            # cycles to check for stability
@@ -173,6 +197,11 @@ def _fresh_material(
     m.volume = volume
     m.depletable = True
     return m
+
+
+def _norm(vec: dict) -> dict:
+    s = sum(vec.values())
+    return {n: f / s for n, f in vec.items()}
 
 
 def _is_hm(nuc: str) -> bool:
@@ -299,6 +328,7 @@ class CycleRunner:
         self._check_model_detail()
 
         state = self._load_or_initialize_state()
+        self._write_run_config(state, n_cycles)
 
         for _ in range(n_cycles):
             cycle = state.current_cycle
@@ -342,6 +372,32 @@ class CycleRunner:
 
     # --------------------------------------------------------------- private
 
+    def _write_run_config(self, state: CycleState, n_cycles: int) -> None:
+        """Record this launch's settings (read by status_dashboard.py)."""
+        import sys
+        from datetime import datetime, timezone
+        cfg = self.cfg
+        doc = {
+            "loadout": self.loadout_path,
+            "argv": sys.argv[1:],
+            "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "start_cycle": state.current_cycle,
+            "target_cycles": state.current_cycle + n_cycles,
+            "cycle_length_days": cfg.cycle_length_days,
+            "timesteps_days": cfg.timesteps,
+            "profile": cfg.profile,
+            "search_profile": cfg.search_profile,
+            "search_model": "smeared" if self._smeared_search else "same",
+            "k_target": cfg.k_target,
+            "k_max": cfg.k_max,
+            "reload_mode": cfg.reload_mode,
+            "shuffle": cfg.shuffle,
+            "external_feed": cfg.nfrc.external_feed,
+            "pin_level": bool(cfg.pin_level),
+            "axial_zones": self._n_zones,
+        }
+        (self.run_dir / "run_config.json").write_text(json.dumps(doc, indent=2))
+
     def _load_loadout(self) -> None:
         self._positions, self._asm_types = load_core(self.loadout_path)
         if self.cfg.cycle_length_days is None:
@@ -379,6 +435,8 @@ class CycleRunner:
                 ref, f"_ref_{type_name}", self._asm_vol[type_name]
             )
         self._driver_types = frozenset(drivers)
+        self._slot_qr = {p.material_id: (p.q, p.r) for p in self._positions
+                         if p.type in drivers | blankets}
         self._blanket_types = frozenset(blankets)
 
     @property
@@ -436,7 +494,9 @@ class CycleRunner:
                 loadout_name=Path(self.loadout_path).stem,
                 fuel_types=self._fuel_types,
             )
-            self.batch_mgr.stagger_initial_core(state)
+            # ages dealt per 3-fold symmetry group, so whole groups discharge together
+            symmetric_stagger(state.in_core, self._slot_qr,
+                              lambda t: self.cfg.batch.for_type(t).max_cycles_in_core)
             print(f"  Initialising fresh cycle state for '{state.loadout_name}' "
                   f"({len(state.in_core)} assemblies)")
         return state
@@ -561,6 +621,9 @@ class CycleRunner:
             rods=rods_from_types(self._asm_types),
         )
         model.export_to_xml(directory=cycle_dir)
+        with open(os.path.join(cycle_dir, "positions.json"), "w") as f:   # where each assembly sits
+            json.dump({mid: dict(slot=e.position_id, q=e.q, r=e.r)
+                       for mid, e in sorted(state.in_core.items())}, f, indent=1)
 
         if cycle == 0:
             boc_hm = _sum_comps(_hm_grams(m) for zones in per_asm_mats.values() for m in zones)
@@ -579,8 +642,10 @@ class CycleRunner:
         eoc_hm = _sum_comps(self._asm_hm_g(eoc_mats, mid) for mid in in_core_ids)
         tru_g, ma_frac = compute_tru_metrics(boc_hm)
         cr = _compute_cr(cycle_dir, self.cfg.timesteps)
+        self._update_burn(state, boc_mats, eoc_mats)
 
         # ---- Discharge and cooling ------------------------------------------
+        slot_before = {mid: (e.position_id, e.fima) for mid, e in state.in_core.items()}
         ready_for_nfrc, newly_discharged = self.batch_mgr.step(state, cycle)
         for entry in newly_discharged:
             entry.hm_g = self._asm_hm_g(eoc_mats, entry.material_id)
@@ -591,6 +656,11 @@ class CycleRunner:
         for entry in ready_for_nfrc:
             cooling = self.cfg.batch.for_type(entry.assembly_type).cooling_cycles
             hm = decay(entry.hm_g, cooling * self.cfg.cycle_length_days / 365.25)
+            if self.cfg.reload_mode == "haleu_once_through":   # no reprocessing
+                discharged_tru_g += _tru_g(hm)
+                state.add_to_ledger("stored", sum(hm.values()))
+                state.add_to_ledger("decay_loss", sum(entry.hm_g.values()) - sum(hm.values()))
+                continue
             tru, u, waste = electrorefine(hm, nfrc.tru_recovery, nfrc.u_recovery)
             for stock, product in ((state.tru_stock_g, tru), (state.u_stock_g, u)):
                 for n, g in product.items():
@@ -599,6 +669,12 @@ class CycleRunner:
             state.add_to_ledger("nfrc_in", sum(entry.hm_g.values()))
             state.add_to_ledger("decay_loss", sum(entry.hm_g.values()) - sum(hm.values()))
             state.add_to_ledger("waste", sum(waste.values()))
+
+        # ---- Shuffle the assemblies that stay ---------------------------------
+        self._shuffle(state, cycle, [dict(assembly=e.material_id, slot=slot_before[e.material_id][0],
+                                          at=list(self._slot_qr[slot_before[e.material_id][0]]),
+                                          fima=slot_before[e.material_id][1])
+                                     for e in newly_discharged])
 
         # ---- Fabricate fresh assemblies for the vacated slots ---------------
         scale, predicted = self._search_reload(state, cycle)
@@ -620,11 +696,44 @@ class CycleRunner:
             fissile_eoc_kg=_fissile_g(eoc_hm) / 1000.0,
             external_tru_kg=fab_totals["external"] / 1000.0,
             makeup_u_kg=fab_totals["makeup_u"] / 1000.0,
+            enriched_u_kg=fab_totals["enriched_u"] / 1000.0,
+            reload_enriched_u_frac=fab_totals["enriched_u_frac"],
             tru_stock_kg=sum(state.tru_stock_g.values()) / 1000.0,
             reload_scale=scale,
             reload_tru_frac=fab_totals["tru_frac"],
             predicted_boec_keff=predicted,
+            search_model="smeared" if self._smeared_search else "same",
         )
+
+    def _update_burn(self, state: CycleState, boc_mats: dict, eoc_mats: dict) -> None:
+        """FIMA and loaded HM per assembly; last cycle's relative power per driver slot."""
+        power = {}
+        for mid, e in state.in_core.items():
+            boc = sum(self._asm_hm_g(boc_mats, mid).values())
+            eoc = sum(self._asm_hm_g(eoc_mats, mid).values())
+            if e.hm_loaded_g <= 0.0:
+                e.hm_loaded_g = boc
+            e.fima = 1.0 - eoc / e.hm_loaded_g
+            if e.assembly_type in self._driver_types:
+                power[e.position_id] = boc - eoc      # HM fissioned ~ energy
+        mean = sum(power.values()) / len(power) if power else 0.0
+        state.slot_power = {s: p / mean for s, p in power.items()} if mean > 0 else {}
+
+    def _shuffle(self, state: CycleState, cycle: int, discharged: list) -> None:
+        """Plan and apply this refuelling's loading pattern; record it in shuffle.json."""
+        plan = plan_shuffle(
+            self.cfg.shuffle, state.in_core, self._slot_qr,
+            {p.material_id: p.type for p in self._positions if p.type in self._fuel_types},
+            slot_power=state.slot_power, types=self._driver_types,
+        )
+        doc = plan.to_dict(state.in_core, self._slot_qr, discharged)   # before the move: from = old slot
+        apply_plan(plan, state.in_core, self._slot_qr)
+        doc["cycle_completed"] = cycle
+        with open(os.path.join(self._cycle_dir(cycle), "shuffle.json"), "w") as f:
+            json.dump(doc, f, indent=1)
+        if plan.moves:
+            print(f"  Shuffle ({plan.strategy}): {len(plan.moves)} moves, "
+                  f"{len(plan.fresh_slots)} fresh slots" + ("" if plan.symmetric else " (asymmetric)"))
 
     def _search_reload(self, state: CycleState, cycle: int) -> tuple[float, Optional[float]]:
         """
@@ -659,13 +768,20 @@ class CycleRunner:
             print(f"  reload search: scale {scale:.5f} -> k = {k:.5f} ± {k_unc:.5f}")
             return k, k_unc
 
+        bias = self._search_bias(state)
+        target = cfg.k_target - bias
+        if bias:
+            print(f"  reload search on the smeared model: target {target:.5f} "
+                  f"(pin-model bias {bias * 1e5:+.0f} pcm)")
         res = secant_search(
-            evaluate, cfg.k_target, x0=self._last_scale(state),
+            evaluate, target, x0=self._last_scale(state),
             tol_pcm=cfg.search_tol_pcm, max_iter=cfg.search_max_iter,
-            bounds=(0.2, self._max_scale()),
+            bounds=self._scale_bounds(),
         )
         with open(Path(self._cycle_dir(cycle)) / "reload_search.json", "w") as f:
-            json.dump({"k_target": cfg.k_target, "profile": cfg.search_profile,
+            json.dump({"k_target": cfg.k_target, "search_target": target, "bias": bias,
+                       "search_model": "smeared" if self._smeared_search else "same",
+                       "profile": cfg.search_profile,
                        **res.to_dict()}, f, indent=2)
         shutil.rmtree(search_root, ignore_errors=True)
 
@@ -675,7 +791,7 @@ class CycleRunner:
                 f"(best scale {res.x:.4f}, k = {res.k:.5f} ± {res.k_unc:.5f}); "
                 f"see reload_search.json"
             )
-        if res.k - 2.0 * res.k_unc > cfg.k_max:
+        if res.k + bias - 2.0 * res.k_unc > cfg.k_max:
             raise RuntimeError(
                 f"T7.4 halt: reload for cycle {cycle + 1} gives BOEC k = {res.k:.5f} "
                 f"> {cfg.k_max}"
@@ -687,7 +803,30 @@ class CycleRunner:
         for r in reversed(state.cycle_records):
             if r.predicted_boec_keff is not None:
                 return r.reload_scale
-        return 1.0
+        # first reload: the startup loading (haleu_to_tru: x = 2 is all TRU + startup HALEU)
+        return 2.0 if self.cfg.reload_mode == "haleu_to_tru" else 1.0
+
+    def _scale_bounds(self) -> tuple[float, float]:
+        mode = self.cfg.reload_mode
+        if mode == "tru":
+            return 0.2, self._max_scale()
+        h0 = min(self._startup_enriched_frac(t) for t in self._driver_types)
+        if mode == "haleu_once_through":
+            return 0.05, 1.0 / h0
+        return 0.05, 1.0 + 1.0 / h0
+
+    def _startup_enriched_frac(self, asm_type: str) -> float:
+        """Fraction of a driver's startup U that is enriched feed (from its U-235 content)."""
+        vec = _hm_vec(self._ref_mats[asm_type])
+        u = {n: f for n, f in vec.items() if nuclide_element(n) == "U"}
+        e = u.get("U235", 0.0) / sum(u.values())
+        e_du = self.cfg.nfrc.du_u235_frac
+        e_feed = _norm(U_VECTORS[self.cfg.enriched_u_feed])["U235"]
+        h0 = (e - e_du) / (e_feed - e_du)
+        if not 0.0 < h0 <= 1.0 + 1e-9:
+            raise ValueError(f"'{asm_type}' startup U-235 {e:.4f} is not a blend of "
+                             f"{self.cfg.enriched_u_feed} and DU (h = {h0:.3f})")
+        return min(h0, 1.0)
 
     def _max_scale(self) -> float:
         """Keep the reload TRU fraction under the material clamp (0.35 TRU/HM)."""
@@ -698,13 +837,38 @@ class CycleRunner:
         return sum(f for n, f in _hm_vec(self._ref_mats[asm_type]).items()
                    if nuclide_element(n) in TRU_ELEMENTS)
 
-    def _transport_keff(self, in_core: dict, cycle: int, workdir: Path) -> tuple[float, float]:
-        """BOC k-eff of the core `in_core` would form at the start of `cycle`."""
+    @property
+    def _smeared_search(self) -> bool:
+        return bool(self.cfg.pin_level) and self.cfg.search_model == "smeared"
+
+    def _search_bias(self, state: CycleState) -> float:
+        """
+        Mean (pin-model BOEC k - smeared search prediction) over the last 3 reloads;
+        0 when searches run on the run's own model or no pair exists yet.
+        """
+        if not self._smeared_search:
+            return 0.0
+        recs = state.cycle_records
+        d = [b.boec_keff - a.predicted_boec_keff for a, b in zip(recs, recs[1:])
+             if a.predicted_boec_keff is not None and a.search_model == "smeared"]
+        return sum(d[-3:]) / len(d[-3:]) if d else 0.0
+
+    def _transport_keff(self, in_core: dict, cycle: int, workdir: Path,
+                        rods: Optional[dict] = None) -> tuple[float, float]:
+        """
+        BOC k-eff of the core `in_core` would form at the start of `cycle`, on the
+        search model (smeared copy for pin-level runs, see _smeared_search).
+        rods: universe -> RodSpec overriding the loadout's insertions (rod searches).
+        """
         prof = RUN_PROFILES[self.cfg.search_profile]
         workdir.mkdir(parents=True, exist_ok=True)
+        mats = self._build_per_assembly_mats(in_core, cycle)
+        if self._smeared_search:
+            mats = Smearer(self._base_mats_dict).smear(
+                mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
         model = build_model_per_assembly(
             positions=self._positions_for(in_core),
-            per_asm_fuel_mats=self._build_per_assembly_mats(in_core, cycle),
+            per_asm_fuel_mats=mats,
             base_mats_dict=self._base_mats_dict,
             settings_override={
                 "particles": prof["particles"],
@@ -712,8 +876,8 @@ class CycleRunner:
                 "inactive":  prof["inactive"],
             },
             axial=self._axial,
-            pin_lattices=self._pin_lattices,
-            rods=rods_from_types(self._asm_types),
+            pin_lattices=None if self._smeared_search else self._pin_lattices,
+            rods=rods if rods is not None else rods_from_types(self._asm_types),
         )
         with openmc.StatePoint(model.run(cwd=str(workdir))) as sp:
             k = sp.keff
@@ -744,17 +908,26 @@ class CycleRunner:
         for p in vacant:
             by_type.setdefault(p.type, []).append(p)
 
-        totals = {"tru": 0.0, "external": 0.0, "makeup_u": 0.0, "tru_frac": {}}
+        mode = self.cfg.reload_mode
+        enriched = U_VECTORS[self.cfg.enriched_u_feed]
+        if mode == "haleu_to_tru":
+            # spread the recovered TRU evenly over every driver being reloaded
+            driver_mol = sum(len(sl) * _hm_mol(self._ref_mats[t])
+                             for t, sl in by_type.items() if t in self._driver_types)
+            stock_mol = sum(g / atomic_mass(n) for n, g in tru_stock.items())
+            avail_frac = min(self.cfg.max_tru_frac, stock_mol / driver_mol) if driver_mol else 0.0
+
+        totals = {"tru": 0.0, "external": 0.0, "makeup_u": 0.0, "enriched_u": 0.0,
+                  "tru_frac": {}, "enriched_u_frac": {}}
         fresh: list[InCoreEntry] = []
         for asm_type, slots in sorted(by_type.items()):
             ref = self._ref_mats[asm_type]
-            if asm_type in self._driver_types:
+            if asm_type in self._driver_types and mode == "tru":
                 tru_frac = self._startup_tru_frac(asm_type) * scale
                 if tru_frac <= 0.0:
-                    raise NotImplementedError(
-                        f"'{asm_type}' starts on U-only fuel; its U/TRU transition "
-                        f"reload (recovered TRU plus external enriched U) is not "
-                        f"implemented yet."
+                    raise ValueError(
+                        f"'{asm_type}' starts on U-only fuel; use reload_mode "
+                        f"'haleu_once_through' or 'haleu_to_tru'."
                     )
                 fab = fabricate(
                     len(slots), _hm_mol(ref), tru_frac, tru_stock, u_stock,
@@ -762,6 +935,21 @@ class CycleRunner:
                     recycle_u=nfrc.recycle_u,
                 )
                 totals["tru_frac"][asm_type] = tru_frac
+            elif asm_type in self._driver_types:
+                h0 = self._startup_enriched_frac(asm_type)
+                if mode == "haleu_once_through":
+                    tru_frac, h = 0.0, min(1.0, h0 * scale)
+                else:
+                    tru_frac = avail_frac * min(scale, 1.0)
+                    h = min(1.0, h0 * max(scale - 1.0, 0.0))
+                fab = fabricate(
+                    len(slots), _hm_mol(ref), tru_frac, tru_stock, u_stock,
+                    makeup_u_vec=makeup_u, external_vec={},
+                    recycle_u=nfrc.recycle_u and mode != "haleu_once_through",
+                    enriched_u_vec=enriched, enriched_u_frac=h,
+                )
+                totals["tru_frac"][asm_type] = tru_frac
+                totals["enriched_u_frac"][asm_type] = h
             else:
                 fab = fabricate(
                     len(slots), _hm_mol(ref), 0.0, {}, {},
@@ -770,12 +958,15 @@ class CycleRunner:
 
             ext_g = sum(fab.from_external.values())
             makeup_g = sum(fab.from_makeup_u.values())
+            enr_g = sum(fab.from_enriched_u.values())
             totals["tru"] += sum(fab.from_tru_stock.values()) + ext_g
             totals["external"] += ext_g
             totals["makeup_u"] += makeup_g
+            totals["enriched_u"] += enr_g
             if not dry_run:
                 state.add_to_ledger("external_tru", ext_g)
                 state.add_to_ledger("makeup_u", makeup_g)
+                state.add_to_ledger("enriched_u", enr_g)
                 state.add_to_ledger("fabricated", fab.total_g)
 
             for p in slots:
@@ -815,8 +1006,17 @@ if __name__ == "__main__":
                     help="transport statistics (default: standard)")
     ap.add_argument("--cycle-days", type=float,
                     help="irradiation days per cycle (default: the loadout's Triplett value)")
-    ap.add_argument("--external-feed", choices=PU_VECTORS, default="reactor_grade",
-                    help="Pu vector for startup / shortfall TRU (default: reactor_grade)")
+    ap.add_argument("--external-feed", choices=PU_VECTORS,
+                    help="Pu vector for startup / shortfall TRU (default: the loadout's "
+                         "fuel_cycle.external_feed, else reactor_grade)")
+    ap.add_argument("--reload-mode", choices=RELOAD_MODES,
+                    help="driver reload fabrication (default: the loadout's fuel_cycle.reload_mode, "
+                         "else tru)")
+    ap.add_argument("--shuffle", choices=STRATEGIES,
+                    help="loading pattern at each refuelling (default: the loadout's fuel_cycle.shuffle, "
+                         "else in_place); fuel_cycle/shuffle.py")
+    ap.add_argument("--enriched-u-feed", choices=U_VECTORS,
+                    help="enriched U for the haleu_* reload modes (default: haleu)")
     ap.add_argument("--no-recycle-u", action="store_true",
                     help="fresh DU matrix only; discard recovered U")
     ap.add_argument("--blanket-cycles", type=int, default=4,
@@ -825,12 +1025,17 @@ if __name__ == "__main__":
                     help="run all cycles even after equilibrium is detected")
     ap.add_argument("--no-search", action="store_true",
                     help="reload at the startup TRU fraction instead of searching")
-    ap.add_argument("--k-target", type=float, default=1.005,
-                    help="BOEC k-eff target for the reload search (default: 1.005)")
+    ap.add_argument("--k-target", type=float,
+                    help="BOEC k-eff target for the reload search (default: the loadout's "
+                         "fuel_cycle.k_target, else 1.005)")
     ap.add_argument("--search-profile", choices=RUN_PROFILES, default="quick",
                     help="transport statistics for reload-search solves (default: quick)")
-    ap.add_argument("--k-max", type=float, default=1.010,
-                    help="BOEC k-eff above which a reload halts the run (default: 1.010, T7.4)")
+    ap.add_argument("--k-max", type=float,
+                    help="BOEC k-eff above which a reload halts the run (default: the loadout's "
+                         "fuel_cycle.k_max, else 1.010, T7.4)")
+    ap.add_argument("--search-model", choices=("smeared", "same"), default="smeared",
+                    help="pin-level runs: search on a smeared copy of the core, bias-corrected "
+                         "(default), or on the pin model itself")
     ap.add_argument("--max-step-days", type=float, default=60.0,
                     help="longest depletion step after the short leading steps (default: 60)")
     ap.add_argument("--pins", action="store_true", default=None,
@@ -842,9 +1047,14 @@ if __name__ == "__main__":
     opts = ap.parse_args()
 
     name = Path(opts.loadout).stem
+    # Mission settings: CLI flag, else the loadout's "fuel_cycle" block, else the built-in default
+    mission = json.loads(Path(opts.loadout).read_text()).get("fuel_cycle", {})
+    pick = lambda flag, key, default: flag if flag is not None else mission.get(key, default)
     pin_level = opts.pins if opts.pins is not None else load_pin_level(opts.loadout)
     n_zones = opts.axial_zones or load_axial(opts.loadout).axial_zones
-    detail = ("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
+    shuffle = opts.shuffle or mission.get("shuffle", "in_place")
+    detail = (("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
+              + ("" if shuffle == "in_place" else f"__sh-{shuffle}"))
     run_dir = opts.run_dir or (
         f"runs/{name}__cycles{detail}" if opts.profile == "standard"
         else f"runs/{name}__cycles{detail}__{opts.profile}"
@@ -853,15 +1063,22 @@ if __name__ == "__main__":
         cycle_length_days=opts.cycle_days,
         profile=opts.profile,
         batch=BatchConfig.prism_breeder(blanket_cycles=opts.blanket_cycles),
-        nfrc=NFRCConfig(external_feed=opts.external_feed, recycle_u=not opts.no_recycle_u),
+        nfrc=NFRCConfig(external_feed=pick(opts.external_feed, "external_feed", "reactor_grade"),
+                        recycle_u=not opts.no_recycle_u),
+        reload_mode=pick(opts.reload_mode, "reload_mode", "tru"),
+        shuffle=shuffle,
+        enriched_u_feed=pick(opts.enriched_u_feed, "enriched_u_feed", "haleu"),
         search_reload=not opts.no_search,
-        k_target=opts.k_target,
-        k_max=opts.k_max,
+        k_target=pick(opts.k_target, "k_target", 1.005),
+        k_max=pick(opts.k_max, "k_max", 1.010),
         max_step_days=opts.max_step_days,
         search_profile=opts.search_profile,
+        search_model=opts.search_model,
         pin_level=pin_level,
         axial_zones=n_zones,
     )
+    print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "
+          f"k target {cfg.k_target} (max {cfg.k_max})")
     runner = CycleRunner(loadout_path=opts.loadout, run_dir=run_dir, config=cfg)
     final_state = runner.run(n_cycles=opts.cycles, stop_at_equilibrium=not opts.no_stop)
     print(f"\nCompleted {len(final_state.cycle_records)} cycles.")

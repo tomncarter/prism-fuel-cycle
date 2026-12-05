@@ -1,0 +1,19 @@
+{
+  "_comment": "Fuel-cycle missions shown by status_dashboard.py. Each runs through fuel_cycle.cycle_runner on its loadout; mission settings (external feed, reload mode, k target) live in the loadout's \"fuel_cycle\" block. Targets: Triplett 2012 Table II (T1.4 CR +/-5%, T2.1 average discharge burnup +/-5 MWd/kg, T2.2 peak +5%); null = no published value.",
+  "missions": [
+    {"id": "unf_recycle", "label": "UNF recycle (EG23)", "loadout": "core_loadouts/prism_unf_recycle_k103.json",
+     "targets": {"cr": 0.72, "avg_burnup": 87.51, "peak_burnup": 122.7}},
+    {"id": "breakeven", "label": "Breakeven", "loadout": "core_loadouts/prism_breakeven_k103.json",
+     "targets": {"cr": 1.06, "avg_burnup": 106.3, "peak_burnup": 147.0}},
+    {"id": "breeder", "label": "Breeder", "loadout": "core_loadouts/prism_breeder_k103.json",
+     "targets": {"cr": 1.23, "avg_burnup": 106.3, "peak_burnup": 147.0}},
+    {"id": "weapons_pu", "label": "Weapons-Pu consumption", "loadout": "core_loadouts/prism_weapons_pu_k103.json",
+     "targets": {"cr": 1.00, "avg_burnup": 106.3, "peak_burnup": null}},
+    {"id": "reactor_pu", "label": "Reactor-Pu disposition", "loadout": "core_loadouts/prism_reactor_pu_k103.json",
+     "targets": {"cr": null, "avg_burnup": null, "peak_burnup": null}},
+    {"id": "haleu_eg24", "label": "HALEU to EG24 (U/TRU recycle)", "loadout": "core_loadouts/prism_haleu_eg24_k103.json",
+     "targets": {"cr": null, "avg_burnup": null, "peak_burnup": null}},
+    {"id": "haleu_once", "label": "HALEU once-through", "loadout": "core_loadouts/prism_haleu_once_k103.json",
+     "targets": {"cr": null, "avg_burnup": null, "peak_burnup": null}}
+  ]
+}

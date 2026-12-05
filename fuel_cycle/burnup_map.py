@@ -12,7 +12,8 @@ Writes <run>/burnup/:
     cycle_NNN_burnup.png      core map of end-of-cycle burnup for the chosen cycle(s)
 
 Method.  Every fuel and blanket assembly in a cycle run has its own depletable
-material, named <type>_q<q>_r<r>_c<cycle loaded>; assemblies never move.  For
+material, named <type>_q<q>_r<r>_c<cycle loaded> after the slot it was loaded in; in
+shuffled runs cycle_NNN/positions.json gives the slot it sat in that cycle.  For
 each cycle the core's thermal energy (sum of source_rate x step length in
 depletion_results.h5) is shared among materials in proportion to their fissions,
 taken as the drop in heavy-metal (Z >= 90) atoms over the cycle: a fission
@@ -89,6 +90,9 @@ def _cycle_table(cycle: int, d: Path) -> pd.DataFrame:
 
     a0, a1 = atoms(first)[:, hm_idx], atoms(last)[:, hm_idx]
     names = _material_names(d / "materials.xml")
+    # shuffled runs: the slot an assembly occupied this cycle (its name keeps the slot it was loaded in)
+    pos_file = d / "positions.json"
+    where = json.loads(pos_file.read_text()) if pos_file.exists() else {}
 
     rows = []
     for mat_id, i in first.index_mat.items():
@@ -99,7 +103,9 @@ def _cycle_table(cycle: int, d: Path) -> pd.DataFrame:
         rows.append(dict(
             cycle=cycle, material=name, assembly=m["asm"], zone=int(m["z"] or 0),
             assembly_type=m["type"],
-            q=int(m["q"]), r=int(m["r"]), cycle_loaded=int(m["c"]),
+            q=where[m["asm"]]["q"] if m["asm"] in where else int(m["q"]),
+            r=where[m["asm"]]["r"] if m["asm"] in where else int(m["r"]),
+            cycle_loaded=int(m["c"]),
             hm_boc_kg=float(a0[i] @ hm_amu) / AVOGADRO / 1000.0,
             hm_eoc_kg=float(a1[i] @ hm_amu) / AVOGADRO / 1000.0,
             fissions=float(a0[i].sum() - a1[i].sum()),
@@ -185,7 +191,23 @@ def write_tables(run: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     asm.to_parquet(out / "burnup.parquet", index=False)
     if zones["zone"].max() > 0:
         zones.to_parquet(out / "burnup_zones.parquet", index=False)
+    (out / "burnup_summary.json").write_text(json.dumps(discharge_summary(asm), indent=2))
     return asm, zones
+
+
+def discharge_summary(asm: pd.DataFrame) -> list[dict]:
+    """
+    Per cycle, the driver assemblies discharged at its end (full histories only):
+    HM-weighted average and peak burnup (T2.1 / T2.2).  Read by status_dashboard.py.
+    """
+    d = asm[asm["discharged"] & ~asm["partial_history"]
+            & asm["assembly_type"].isin(["inner_fuel", "outer_fuel"])]
+    out = []
+    for cycle, g in d.groupby("cycle"):
+        out.append(dict(cycle=int(cycle), n=int(len(g)),
+                        avg_mwd_kg=float((g.burnup_mwd_kg * g.hm_loaded_kg).sum() / g.hm_loaded_kg.sum()),
+                        peak_mwd_kg=float(g.burnup_mwd_kg.max())))
+    return out
 
 
 def plot_cycle(df: pd.DataFrame, cycle: int, out_png: Path, labels: bool = True) -> None:

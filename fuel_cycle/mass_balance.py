@@ -92,8 +92,9 @@ def check(run_dir: str, loadout_path: str = "core_loadouts/prism_breakeven.json"
     L = state.ledger_g
     cooling_g = sum(_total(e.hm_g) for e in state.cooling_queue)
     stocks_g = _total(state.tru_stock_g) + _total(state.u_stock_g)
-    inputs = L["initial_u"] + L["initial_tru"] + L.get("external_tru", 0.0) + L.get("makeup_u", 0.0)
-    accounted = (burnup_g + in_core_g + cooling_g + stocks_g
+    inputs = (L["initial_u"] + L["initial_tru"] + L.get("external_tru", 0.0)
+              + L.get("makeup_u", 0.0) + L.get("enriched_u", 0.0))
+    accounted = (burnup_g + in_core_g + cooling_g + stocks_g + L.get("stored", 0.0)
                  + L.get("waste", 0.0) + L.get("decay_loss", 0.0))
     rel = abs(inputs - accounted) / inputs
     fab_rel = abs(fresh_built_g - L.get("fabricated", 0.0)) / max(L.get("fabricated", 1.0), 1.0)
@@ -101,10 +102,11 @@ def check(run_dir: str, loadout_path: str = "core_loadouts/prism_breakeven.json"
     kg = lambda g: f"{g/1e3:12.2f} kg"
     print("\nInputs:   initial U", kg(L["initial_u"]), " initial TRU", kg(L["initial_tru"]))
     print("          external TRU", kg(L.get("external_tru", 0.0)),
-          " makeup U", kg(L.get("makeup_u", 0.0)))
+          " makeup U", kg(L.get("makeup_u", 0.0)), " enriched U", kg(L.get("enriched_u", 0.0)))
     print("Where:    burned", kg(burnup_g), " in core", kg(in_core_g),
           " cooling", kg(cooling_g))
-    print("          stocks", kg(stocks_g), " waste", kg(L.get("waste", 0.0)),
+    print("          stocks", kg(stocks_g), " stored", kg(L.get("stored", 0.0)),
+          " waste", kg(L.get("waste", 0.0)),
           " decay loss", kg(L.get("decay_loss", 0.0)))
     print(f"\nSystem HM balance error   : {rel:.2e}  (gate {GATE_REL:.0e})")
     print(f"Fabricated vs built fresh : {fab_rel:.2e}")

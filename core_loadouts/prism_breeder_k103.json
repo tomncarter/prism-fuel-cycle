@@ -202,5 +202,11 @@
     "converged": true,
     "profile": "quick",
     "searched_at": "2026-11-15T18:09:06+00:00"
+  },
+  "fuel_cycle": {
+    "reload_mode": "tru",
+    "external_feed": "reactor_grade",
+    "k_target": 1.03,
+    "k_max": 1.04
   }
 }

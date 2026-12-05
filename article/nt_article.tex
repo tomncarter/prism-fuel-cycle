@@ -31,6 +31,13 @@
 \usepackage{xcolor}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
+\graphicspath{{../figures/article/}}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\dbltopfraction}{0.9}
+\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.6}
+\renewcommand{\dblfloatpagefraction}{0.6}
+\setcounter{dbltopnumber}{2}
 \usepackage{natbib}
 \usepackage{hyperref}
 \usepackage{etoolbox}
@@ -878,6 +885,109 @@ processing separated Pu feedstock to LWR UNF.  This section
 characterizes that trajectory across a parametric space spanning
 fuel composition, conversion ratio, and burnup.
 
+\paragraph{Multi-cycle approach to equilibrium.}
+Each of the four core configurations was carried through 20
+consecutive depletion cycles (cycles 0--19) with the per-assembly
+model, at the cycle lengths of Fig.~\ref{fig:swing} (365~days for UNF
+recycle, 700~days for breakeven and breeder, 790~days for weapons
+Pu).  At each reload the driver TRU/HM fraction of the fresh charge
+was searched to bring beginning-of-cycle $k_\text{eff}$ to 1.03; the
+achieved values averaged 1.029--1.030 over the last three cycles of
+every run.  Recovered TRU is recycled first; the UNF recycle core,
+which consumes more TRU than it breeds, draws the shortfall from
+LWR UNF, while the other three place their surplus in a TRU stock.
+Equilibrium values below are means over cycles 17--19.
+
+Figure~\ref{fig:equilibrium} shows the approach to equilibrium.
+The conversion ratio settles within about ten cycles in every
+configuration: 1.18 for the breeder, 1.13 for breakeven, 1.11 for
+weapons Pu (still rising slowly as the in-core Pu degrades) and 0.84
+for UNF recycle.  These are higher than the Triplett nominal values
+of Table~\ref{tab:fuelcycle} for every configuration except the
+breeder, which falls 0.05 short.  The in-core TRU inventory at BOC rises from 1.9--2.5~t
+in the startup cores to 2.6--2.8~t at equilibrium.  The minor
+actinide share of in-core TRU falls from 12.4\% to 9.0\% in the UNF
+recycle core as the LWR-derived Am and Np are burned, and builds up
+from zero to 2.9--3.1\% in the breakeven and breeder cores and to
+1.7\% in the weapons Pu core.  The searched reload TRU/HM fraction
+fluctuates by 1--2 percentage points from cycle to cycle in the three
+self-sustaining cores; this is the reload search responding to
+Monte Carlo noise in $k_\text{eff}$ ($\sigma \approx 150$~pcm) and to
+the varying composition of the recycled stream, not a physical trend.
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{fig1_equilibrium}
+  \caption{Approach to equilibrium over 20 cycles for the four core
+    configurations: conversion ratio, searched reload driver TRU/HM
+    (assembly-weighted inner/outer), in-core TRU inventory at BOC, and
+    minor-actinide share of in-core TRU.  All reloads searched to
+    BOC $k_\text{eff} = 1.03$.}
+  \label{fig:equilibrium}
+\end{figure*}
+
+The equilibrium mass flows (Fig.~\ref{fig:massflows}) separate the
+configurations by mission.  The UNF recycle core is a net TRU burner,
+reducing the in-core inventory by 81~kg per full-power year, and
+requires 83~kg/yr of external TRU from LWR UNF.  The breakeven,
+breeder and weapons Pu cores are all net producers, sending 51, 71 and
+47~kg/yr of surplus TRU to stock, respectively; none draws on
+external feed after startup.  Makeup depleted uranium, including fresh
+DU blanket assemblies, is about 2.3~t/yr for the breakeven and breeder
+cores, 2.0~t/yr for weapons Pu, and 0.4~t/yr for the blanket-free UNF
+recycle core.
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{fig2_mass_flows}
+  \caption{Equilibrium mass flows per full-power year (mean of cycles
+    17--19): net change of in-core TRU, external TRU feed, surplus TRU
+    sent to stock, and makeup depleted uranium.}
+  \label{fig:massflows}
+\end{figure*}
+
+\paragraph{Burnup reactivity swing.}
+The BOEC--EOEC reactivity loss per cycle (Fig.~\ref{fig:swing}) is
+largest in the startup cycle of the breakeven and weapons Pu cores
+($\sim$5{,}000~pcm) and falls to a fluctuating equilibrium within
+about five cycles.  Over the last ten
+cycles the swing averages 1{,}050~pcm for the breeder, 1{,}740~pcm for
+breakeven and 1{,}830~pcm for weapons Pu, despite their 700--790-day
+cycles, against 2{,}700~pcm for the UNF recycle core over a 365-day
+cycle.  The UNF recycle core therefore needs the largest excess
+reactivity held down by the control system, even though its cycle is
+the shortest.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig6_reactivity_swing}
+  \caption{Burnup reactivity swing (BOEC minus EOEC $k_\text{eff}$)
+    for each cycle.  Bands show $\pm1\sigma$ Monte Carlo uncertainty.}
+  \label{fig:swing}
+\end{figure}
+
+\paragraph{Radial power distribution.}
+Figure~\ref{fig:power} shows the per-assembly relative power at BOC
+of the final cycle.  The assembly peaking factor (maximum relative to
+the driver mean) is 1.39 for UNF recycle, 1.52 for the breeder and
+1.49 for weapons Pu.  The breakeven core reaches 1.83.  These are
+assembly-averaged values at fixed reload enrichment; no shuffling
+optimization was applied (Section~\ref{sec:shuffling}), so they bound
+what an optimized loading pattern would need to flatten.
+
+\begin{figure*}[p]
+  \centering
+  \includegraphics[width=0.48\textwidth]{fig5_radial_power_unf_recycle}\hfill
+  \includegraphics[width=0.48\textwidth]{fig5_radial_power_breakeven}\\[2mm]
+  \includegraphics[width=0.48\textwidth]{fig5_radial_power_breeder}\hfill
+  \includegraphics[width=0.48\textwidth]{fig5_radial_power_weapons_pu}
+  \caption{Relative assembly power at BOC of cycle 19 (driver mean
+    $= 1$) for the UNF recycle, breakeven, breeder and weapons Pu
+    cores.  Grey positions carry no fuel (reflector, shield, control
+    and shutdown rods, GEMs, source).}
+  \label{fig:power}
+\end{figure*}
+
 \paragraph{Parametric sweep over CR and burnup.}
 Simulations are performed across a matrix of inlet TRU compositions
 spanning the range from pure separated Pu (EG23 endpoint,
@@ -901,7 +1011,7 @@ production/consumption are recorded.
   Highlight the transition corridor where CR must be adjusted
   upward to compensate for reduced fissile fraction in the feed.}
 
-\placeholder{Insert Fig.~3: $k_\text{eff}$ trajectory (BOEC,
+\placeholder{Insert figure: $k_\text{eff}$ trajectory (BOEC,
   midcycle, EOEC) as a function of transition cycle number for
   nominal ARC deployment scenario.  Show three transition
   rates: fast (4-cycle transition), nominal (8-cycle), and slow
@@ -937,7 +1047,7 @@ transition duration also depends on NFRC throughput and the
 rate at which UNF feed displaces separated Pu as the primary
 TRU source.
 
-\placeholder{Insert Fig.~4: Fleet-level TRU inventory vs.\
+\placeholder{Insert figure: Fleet-level TRU inventory vs.\
   calendar year for three deployment scenarios (baseline,
   accelerated, delayed), showing the time from first EG23
   startup to full EG24 equilibrium for a 100-module fleet.
@@ -973,12 +1083,29 @@ burnup of $\sim$45~MWd/kg~HM).  The heavier curium isotopes
 lower abundance in single-pass LWR UNF but grow with successive
 recycle passes as Am undergoes neutron capture.
 
-\placeholder{Insert Fig.~5: Evolution of key TRU isotope weight
-  fractions as a function of recycle pass number for UNF recycle
-  (CR~$=$~0.72) configuration.  Show $^{239}$Pu, $^{240}$Pu,
-  $^{241}$Pu, $^{237}$Np, $^{241}$Am, $^{243}$Am, $^{244}$Cm
-  on a normalized (wt\% of total TRU) basis.  Annotate the
-  EG23/EG24 boundary where MA fraction crosses 5\% of TRU.}
+Figure~\ref{fig:isotopics} shows the simulated in-core TRU vector at
+the end of cycle~19 and the evolution of the $^{240}$Pu content of
+the whole-core plutonium (drivers plus blankets, the mix the NFRC
+co-processes).  The UNF recycle core carries the most degraded
+vector: 46\% $^{239}$Pu and 30\% $^{240}$Pu of TRU, with substantial
+$^{242}$Pu, Am and Cm, and its $^{240}$Pu/Pu ratio climbs steadily
+from 26\% to 32\% over 20 cycles without yet levelling off.  The
+three blanketed cores converge on a much cleaner vector of
+69--72\% $^{239}$Pu and 21--22\% $^{240}$Pu, because the blankets
+breed nearly pure $^{239}$Pu.  The weapons Pu core starts at 6\%
+$^{240}$Pu/Pu and crosses the 19\% reactor-grade threshold after
+nine cycles ($\sim$19 full-power years), after which its plutonium
+is indistinguishable from that of the breakeven core.
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{fig3_isotopics}
+  \caption{(a) In-core TRU isotopic vector at the end of cycle~19 by
+    configuration.  (b) $^{240}$Pu content of the whole-core
+    plutonium versus cycle, with the DOE weapons-grade ($<$7\%) and
+    reactor-grade ($\geq$19\%) thresholds.}
+  \label{fig:isotopics}
+\end{figure*}
 
 \textit{EG24 equilibrium (cycles 13+, full TRU recycle).}
 In the equilibrium UNF recycle configuration, the discharged
@@ -993,13 +1120,31 @@ stabilized MA-to-TRU ratio determined by the balance between
 MA production (neutron capture on Pu), MA transmutation
 (fast-spectrum fission of Am and Cm), and MA input in fresh UNF feed.
 
-\placeholder{Report equilibrium MA/TRU ratio (wt\%) for each
-  of the four core configurations, with uncertainty bounds from
-  Monte Carlo statistics.  Compare to the E\&S generic SFR
-  assumption for EG24.  Discuss the multigroup spectral hardening
-  effect: higher MA loading shifts the neutron spectrum upward in
-  energy, increasing fast-fission cross sections for the heavier
-  actinides and partially self-limiting the MA accumulation.}
+The simulated equilibrium MA/TRU ratios (mean of cycles 17--19) are
+9.0\% for UNF recycle, 3.1\% for breakeven, 2.9\% for the breeder
+and 1.7\% for weapons Pu (Fig.~\ref{fig:equilibrium}); the UNF recycle
+value is still falling slowly at cycle~19.
+
+The driver neutron spectra at BOC of cycle~19
+(Fig.~\ref{fig:spectrum}) are nearly identical across the four
+configurations.  The UNF recycle core, with the highest MA loading,
+is slightly \textit{softer}, not harder: it has marginally more flux
+between 100~eV and 100~keV and less between 0.1 and 1~MeV than the
+blanketed cores.  At the coarse group structure tallied here, any
+spectral hardening from MA loading is outweighed by the differences
+in core layout and driver composition.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig7_spectrum}
+  \caption{Driver flux per unit lethargy at BOC of cycle~19
+    (coarse groups, normalized; below 10~eV not shown).}
+  \label{fig:spectrum}
+\end{figure}
+
+\placeholder{Add Monte Carlo uncertainty bounds on the equilibrium
+  MA/TRU ratios and compare to the E\&S generic SFR assumption for
+  EG24.}
 
 \paragraph{Waste stream composition.}
 The fission product waste stream discharged from the NFRC changes
@@ -1280,7 +1425,7 @@ and the relative value assigned to TRU production vs.\
 MA destruction---a policy-level decision that the simulation
 database quantifies but does not resolve.
 
-\placeholder{Insert Fig.~6: Decision tree for CR selection
+\placeholder{Insert figure: Decision tree for CR selection
   as a function of transition cycle number and fleet
   deployment target (fixed fleet size vs.\ growing fleet).
   Show the TRU balance implications (kg TRU produced or

@@ -1,0 +1,201 @@
+{
+  "name": "prism_breakeven_rods_ib17",
+  "description": "Internal-blanket layout study: prism_breakeven_k103_rods with the 42 internal blankets in ring 1 and ring 7 (minus GEMs) instead of rings 1, 2, 4 (Triplett gives the count, not the map). Rod/GEM/source positions unchanged. Fissile loading copied from k103; run fuel_cycle.loading_search before comparing.",
+  "source": "Triplett, Loewen & Dooies, Nucl. Technol. 178 (2012) 186, Tables II-III; rod/GEM/source/notch positions from Fig. 8",
+  "cycle_length_days": 700,
+  "active_height_cm": 106.7,
+  "pin_design": "anl_sprism_driver",
+  "layout": {
+    "mode": "rings_with_overrides",
+    "rings": [
+      {
+        "range": [
+          0,
+          1
+        ],
+        "type": "internal_blanket"
+      },
+      {
+        "range": [
+          2,
+          4
+        ],
+        "type": "inner_fuel"
+      },
+      {
+        "range": [
+          5,
+          6
+        ],
+        "type": "outer_fuel"
+      },
+      {
+        "range": [
+          7,
+          7
+        ],
+        "type": "internal_blanket"
+      },
+      {
+        "range": [
+          8,
+          8
+        ],
+        "type": "radial_blanket"
+      },
+      {
+        "range": [
+          9,
+          10
+        ],
+        "type": "reflector"
+      },
+      {
+        "range": [
+          11,
+          11
+        ],
+        "type": "shield"
+      }
+    ],
+    "overrides": [
+      {
+        "comment": "Triplett 2012 Fig. 8. (q, r) frame: (0, n) straight up, (n, -n) lower-right, (-n, 0) lower-left."
+      },
+      {
+        "comment": "Centre: neutron source"
+      },
+      {
+        "q": 0,
+        "r": 0,
+        "type": "source"
+      },
+      {
+        "comment": "Ring 3 corners, alternating: 3 control (up, lower-right, lower-left) + 3 ultimate shutdown"
+      },
+      {
+        "q": 0,
+        "r": 3,
+        "sym": 3,
+        "type": "control"
+      },
+      {
+        "q": -3,
+        "r": 3,
+        "sym": 3,
+        "type": "ultimate_shutdown"
+      },
+      {
+        "comment": "Ring 6 edge midpoints: 6 control"
+      },
+      {
+        "q": 3,
+        "r": 3,
+        "sym": 6,
+        "type": "control"
+      },
+      {
+        "comment": "Ring 7 corners: 6 gas expansion modules"
+      },
+      {
+        "q": 0,
+        "r": 7,
+        "sym": 6,
+        "type": "gem"
+      },
+      {
+        "comment": "Corner notch: ring-8 corners reflector, ring-10 corners shield, ring-11 corners empty"
+      },
+      {
+        "q": 0,
+        "r": 8,
+        "sym": 6,
+        "type": "reflector"
+      },
+      {
+        "q": 0,
+        "r": 10,
+        "sym": 6,
+        "type": "shield"
+      },
+      {
+        "q": 0,
+        "r": 11,
+        "sym": 6,
+        "type": "empty"
+      }
+    ]
+  },
+  "expected_counts": {
+    "inner_fuel": 48,
+    "outer_fuel": 60,
+    "internal_blanket": 42,
+    "radial_blanket": 42,
+    "control": 9,
+    "ultimate_shutdown": 3,
+    "source": 1,
+    "gem": 6,
+    "reflector": 114,
+    "shield": 66,
+    "empty": 6
+  },
+  "assembly_types": {
+    "inner_fuel": {
+      "universe": "u_inner_fuel",
+      "fuel_params": {
+        "pu_hm_frac": 0.22642440294928454,
+        "ma_tru_frac": 0.0,
+        "zr_frac": 0.1
+      }
+    },
+    "outer_fuel": {
+      "universe": "u_outer_fuel",
+      "fuel_params": {
+        "pu_hm_frac": 0.22642440294928454,
+        "ma_tru_frac": 0.0,
+        "zr_frac": 0.1
+      }
+    },
+    "internal_blanket": {
+      "universe": "u_internal_blanket",
+      "fuel_params": {
+        "u235_frac": 0.002,
+        "pin_design": "anl_blanket"
+      }
+    },
+    "radial_blanket": {
+      "universe": "u_radial_blanket",
+      "fuel_params": {
+        "u235_frac": 0.002,
+        "pin_design": "anl_blanket"
+      }
+    },
+    "control": {
+      "universe": "u_control",
+      "absorber": "control_37",
+      "insertion": 0.0,
+      "comment": "Assumed pinned B4C design (geometry/absorbers.py); insertion = fraction of active height covered, 0 = withdrawn"
+    },
+    "ultimate_shutdown": {
+      "universe": "u_ultimate_shutdown",
+      "absorber": "shutdown_19",
+      "insertion": 0.0,
+      "comment": "Assumed pinned B4C design (geometry/absorbers.py); 0 = withdrawn"
+    },
+    "source": {
+      "universe": "u_source"
+    },
+    "gem": {
+      "universe": "u_gem"
+    },
+    "reflector": {
+      "universe": "u_reflector"
+    },
+    "shield": {
+      "universe": "u_shield"
+    },
+    "empty": {
+      "universe": "u_empty"
+    }
+  }
+}

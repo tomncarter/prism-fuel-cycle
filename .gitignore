@@ -37,3 +37,11 @@ logs/
 
 # Reference PDFs: cited in sources/README.md, not redistributed
 sources/*.pdf
+
+# Article: only the LaTeX source is tracked (build products: .aux, .log, .pdf, ...)
+article/*
+!article/*.tex
+
+# Figures are regenerated from runs (python -m fuel_cycle.*, article_figures.py, visualize_geometry.py)
+figures/*
+!figures/README.md

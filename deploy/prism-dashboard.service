@@ -1,0 +1,17 @@
+# systemd user unit for status_dashboard.py.  Install:
+#   cp deploy/prism-dashboard.service ~/.config/systemd/user/
+#   kill $(cat logs/status_dashboard.pid)            # stop the nohup copy
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-dashboard
+#   sudo loginctl enable-linger $USER                # keep it running after logout and start it at boot
+[Unit]
+Description=PRISM fuel-cycle status dashboard (port 8050)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/prism-fuel-cycle
+ExecStart=/usr/bin/python3 %h/prism-fuel-cycle/status_dashboard.py --serve --host 0.0.0.0 --port 8050
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

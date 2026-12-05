@@ -29,6 +29,8 @@ class InCoreEntry:
     position_id: str = ""    # lattice slot (AssemblyPosition.material_id) it occupies
     fresh_hm_vec: Dict[str, float] = field(default_factory=dict)
     # HM atom fractions as fabricated; used to build the material on its first cycle
+    hm_loaded_g: float = 0.0   # heavy metal at first BOC (set after its first cycle)
+    fima: float = 0.0          # fraction of loaded HM fissioned, as of the last EOC
 
 
 @dataclass
@@ -58,10 +60,13 @@ class CycleRecord:
     fissile_eoc_kg: float = 0.0
     external_tru_kg: float = 0.0         # external feed used to fabricate this reload
     makeup_u_kg: float = 0.0             # fresh DU/NU used this reload (drivers + blankets)
+    enriched_u_kg: float = 0.0           # external enriched U (HALEU) used this reload
+    reload_enriched_u_frac: Dict[str, float] = field(default_factory=dict)  # driver type -> HALEU frac of U
     tru_stock_kg: float = 0.0            # recovered TRU left after fabrication (surplus)
     reload_scale: float = 1.0            # reload TRU fraction / startup TRU fraction
     reload_tru_frac: Dict[str, float] = field(default_factory=dict)  # driver type -> TRU/HM atom frac
-    predicted_boec_keff: Optional[float] = None  # reload search's k for the next cycle
+    predicted_boec_keff: Optional[float] = None  # reload search's k for the next cycle (search model)
+    search_model: str = "same"                   # "smeared": predicted k is from the smeared copy
 
 
 @dataclass
@@ -79,6 +84,7 @@ class CycleState:
     tru_stock_g: Dict[str, float] = field(default_factory=dict)  # recovered TRU awaiting fab
     u_stock_g: Dict[str, float] = field(default_factory=dict)    # recovered U awaiting fab
     ledger_g: Dict[str, float] = field(default_factory=dict)
+    slot_power: Dict[str, float] = field(default_factory=dict)  # slot -> last cycle's relative power
     # cumulative HM flows: external_tru, makeup_u, waste, decay_loss, nfrc_in, fabricated
 
     # ------------------------------------------------------------------ I/O --
@@ -103,6 +109,7 @@ class CycleState:
             tru_stock_g=d.get("tru_stock_g", {}),
             u_stock_g=d.get("u_stock_g", {}),
             ledger_g=d.get("ledger_g", {}),
+            slot_power=d.get("slot_power", {}),
         )
 
     def add_to_ledger(self, key: str, grams: float) -> None:

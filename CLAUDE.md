@@ -70,6 +70,43 @@ as void. Loadouts using `u_control`/`u_control_withdrawn` keep the old solid-B4C
 ./run_openmc.sh python -m fuel_cycle.rod_worth core_loadouts/prism_breakeven_k103_rods.json [--types control] [--insertions 0,0.5,1] [--bank]
 ```
 
+Missions (`missions.json`): UNF recycle, breakeven, breeder, weapons-Pu, reactor-Pu disposition
+(`prism_reactor_pu*`: UNF-recycle burner core fed RG-Pu), HALEU once-through (`prism_haleu_once_k103`)
+and HALEU→EG24 (`prism_haleu_eg24_k103`). A loadout's `"fuel_cycle"` block (`external_feed`,
+`reload_mode`, `k_target`, `k_max`) sets the cycle_runner defaults, so the feed no longer has to be
+passed by hand; CLI flags still override. `reload_mode` (`RELOAD_MODES` in `cycle_runner.py`):
+`tru` (default; TRU/HM = startup × scale, recovered TRU then external feed), `haleu_once_through`
+(no reprocessing — discharges go to the `stored` ledger; HALEU fraction of the U matrix = startup ×
+scale), `haleu_to_tru` (all recovered TRU + recovered U, HALEU tops up: knob x ≤ 1 uses x of the TRU,
+x > 1 adds HALEU fraction (x−1) × startup). Each launch writes `run_config.json` in the run dir.
+
+Loading patterns (`fuel_cycle/shuffle.py`; `--shuffle` or `fuel_cycle.shuffle` in the loadout; run dir
+gets `__sh-<strategy>`): `in_place` (default, old behaviour), `out_in`, `low_leakage` (each zone's oldest
+batch on the zone edge, the rest as `flatten`), `flatten` (most reactive into the slots with the least
+power last cycle). Drivers only, never across inner/outer, whole 120° symmetry groups at a time.
+New runs deal startup ages per symmetry group (`symmetric_stagger`), so they differ from pre-2026-12-04
+runs even in place. Each refuelling writes `cycle_NNN/shuffle.json`; each cycle writes
+`cycle_NNN/positions.json` (assembly → slot), which `burnup_map`/`article_figures` use because material
+names keep the slot an assembly was loaded in. State tracks FIMA per assembly and power per slot.
+```bash
+./run_openmc.sh python -m fuel_cycle.shuffle_map runs/<run> [--cycle N] [--compare runs/<in_place run>]   # → <run>/shuffle/
+```
+
+Searches in pin-level runs (`--search-model smeared`, default) run on a smeared copy of the same core
+(`fuel_cycle/smeared.py`: slug + bond Na + HT9 clad + wire/coolant mixed by area, atoms conserved), with
+the pin-vs-smeared k bias (BOEC pin k − previous search prediction, mean of last 3) taken off the target.
+Measured at BOC on 2026-12-04: pin model +150 pcm (UNF) / +250 pcm (breeder) above smeared, ±100 pcm.
+`CycleRunner._transport_keff(..., rods=...)` is the entry point for the rod-position search too.
+
+Status dashboard (host Python, stdlib only — NOT through `run_openmc.sh`; it reads docker/`/proc`):
+```bash
+nohup python3 status_dashboard.py --serve --host 0.0.0.0 > logs/status_dashboard.log 2>&1 &   # :8050
+# permanent: deploy/prism-dashboard.service (systemd user unit; install steps in the file)
+```
+Shows NUMA load, running containers + log tails, and every run's progress/ETA, k/CR/burnup history
+and T-test chips (T1.1, T1.2, T1.4, T2.1, T2.2, T5.1, T7.1, T7.4). Burnup tests read
+`runs/<run>/burnup/burnup_summary.json` (written by `burnup_map.write_tables`).
+
 Axial power (`power_axial` tally; runs made before 2026-11-29 lack it) and article figures:
 ```bash
 ./run_openmc.sh python plot_axial_power.py runs/<run> [--cycle N]   # → figures/axial/
@@ -85,8 +122,10 @@ docker build -t prism-openmc .
 ```
 
 `./run_openmc.sh` pins each container to one NUMA node (24 cores / 48 threads):
-`NUMA_NODE=0|1` picks the node (default 0), `THREADS=n` overrides the thread count
-(default: all of the node's threads). Run two jobs at once on nodes 0 and 1.
+`NUMA_NODE=0|1` picks the node (default 0). Since 2026-12-04 it leaves `RESERVE_CORES` (default 2)
+physical cores per node out of the container's cpuset for the OS/dashboard/builds, so jobs get 44
+threads; `RESERVE_CORES=0` gives the whole node, `THREADS=n` overrides the thread count. Run two jobs
+at once on nodes 0 and 1. Transparent hugepages are already `always` on this host.
 
 ## Architecture
 

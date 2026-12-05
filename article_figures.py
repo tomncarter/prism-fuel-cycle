@@ -74,7 +74,7 @@ SEQ_RAMP = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7", "#
             "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281", "#0d366b"]
 INK, MUTED, GRID, EMPTY_FILL = "#1f1f1f", "#6b6b6b", "#e4e4e4", "#ececec"
 WG_LIMIT, RG_LIMIT = 7.0, 19.0     # Pu-240 / Pu, wt %
-NAME_RE = re.compile(r"^(?P<type>.+)_q(?P<q>[+-]?\d+)_r(?P<r>[+-]?\d+)_c(?P<c>\d+)$")
+NAME_RE = re.compile(r"^(?P<type>.+)_q(?P<q>[+-]?\d+)_r(?P<r>[+-]?\d+)_c(?P<c>\d+)(?:_z\d+)?$")
 NUC_RE = re.compile(r"^([A-Z][a-z]?)(\d+)")
 TRU_Z = {"Np": 93, "Pu": 94, "Am": 95, "Cm": 96, "Bk": 97, "Cf": 98}
 AVOGADRO = 6.02214076e23
@@ -190,9 +190,12 @@ def iso_groups(comp: dict) -> dict:
     return {k: 100 * v / tot for k, v in g.items()}
 
 
-def load_runs() -> list[Run]:
+def load_runs(exclude=()) -> list[Run]:
     runs = []
     for key, label, color in MISSIONS:
+        if key in exclude:
+            print(f"  {key}: excluded")
+            continue
         try:
             r = Run(key, label, color)
         except FileNotFoundError:
@@ -380,9 +383,14 @@ def assembly_power(run: Run, cycle: int) -> dict:
         mats = {m.id: m.name for m in sp.summary.materials}
         vals = t.mean[:, 0, 0]
         out = {}
+        pos = _sim(run, cycle).parent / "positions.json"   # shuffled runs: where it sat this cycle
+        where = json.loads(pos.read_text()) if pos.exists() else {}
         for b, v in zip(t.filters[0].bins, vals):
             m = NAME_RE.match(mats[int(b)])
-            out[(int(m["q"]), int(m["r"]))] = (m["type"], v)
+            asm = re.sub(r"_z\d+$", "", mats[int(b)])
+            key = ((where[asm]["q"], where[asm]["r"]) if asm in where
+                   else (int(m["q"]), int(m["r"])))   # axial zones of one assembly add up
+            out[key] = (m["type"], out.get(key, (None, 0.0))[1] + v)
     drv = [v for ty, v in out.values() if "blanket" not in ty]
     mean = np.mean(drv)
     return {k: (ty, v / mean) for k, (ty, v) in out.items()}
@@ -485,7 +493,7 @@ def fig7(runs):
     ax.set_xscale("log")
     ax.set_xlim(10, 2e7)   # the groups below 10 eV hold a negligible share of the driver flux
     style(ax, "Neutron energy (eV)", "Flux per unit lethargy (normalised)")
-    ax.set_title("Driver neutron spectrum (coarse groups; below 10 eV not shown)", color=INK, loc="left")
+    ax.set_title(f"Driver neutron spectrum ({len(e) - 1} groups; below 10 eV not shown)", color=INK, loc="left")
     ax.legend(loc="upper left", frameon=False, fontsize=8.5, labelcolor=INK)
     save(fig, "fig7_spectrum")
 
@@ -542,9 +550,11 @@ def main():
     ap.add_argument("figs", nargs="*", help=f"subset of {sorted(FIGS) + ['fig8']} (default: all)")
     ap.add_argument("--allow-stale", action="store_true",
                     help="fig8: use matched-k searches made before the 2026-11-15 fixes")
+    ap.add_argument("--exclude", nargs="+", default=[], metavar="MISSION",
+                    help=f"missions to leave out, from {[m[0] for m in MISSIONS]}")
     opts = ap.parse_args()
     want = opts.figs or sorted(FIGS) + ["fig8"]
-    runs = load_runs() if any(f != "fig8" for f in want) else []
+    runs = load_runs(opts.exclude) if any(f != "fig8" for f in want) else []
     for r in runs:
         print(f"  {r.key}: {r.n} cycles, reload k target {r.k_target:g}")
     for f in want:

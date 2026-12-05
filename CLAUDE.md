@@ -107,6 +107,17 @@ Shows NUMA load, running containers + log tails, and every run's progress/ETA, k
 and T-test chips (T1.1, T1.2, T1.4, T2.1, T2.2, T5.1, T7.1, T7.4). Burnup tests read
 `runs/<run>/burnup/burnup_summary.json` (written by `burnup_map.write_tables`).
 
+Job queue (host Python, stdlib only): starts queued `run_openmc.sh` jobs on free NUMA nodes. A node is
+busy while any `prism-openmc` container is pinned to it (hand-started runs count). Queue jobs run as
+container `jobq-<id>` (`DOCKER_NAME` in `run_openmc.sh`), detached, with logs in `logs/<name>.log` and state in
+`queue/` (git-ignored). `target: cloud` jobs (`kick`) wait for a cloud backend that isn't written yet
+(`BACKENDS` in `jobq.py`).
+```bash
+python3 jobq.py add [--node 0|1] [--after ID] [--hold] [--top] -- python -m fuel_cycle.cycle_runner ...
+python3 jobq.py list | log ID | cancel ID [--kill] | retry ID | pause | resume
+python3 jobq.py run                      # scheduler; permanent: deploy/prism-jobq.service (KillMode=process)
+```
+
 Axial power (`power_axial` tally; runs made before 2026-11-29 lack it) and article figures:
 ```bash
 ./run_openmc.sh python plot_axial_power.py runs/<run> [--cycle N]   # → figures/axial/

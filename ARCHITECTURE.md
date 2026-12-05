@@ -92,6 +92,13 @@ host (Rocky 10, 2 × 24-core NUMA nodes)
   (`deploy/prism-dashboard.service`). It maps each docker client process to its run directory and
   log through `/proc`, samples per-node CPU from `/proc/stat` and memory bandwidth from the IMC
   uncore counters through `perf`, which needs `perf_event_paranoid ≤ 0`.
+- `jobq.py` (host, stdlib) is a FIFO queue in `queue/queue.json`, guarded by a file lock. Its
+  scheduler (`deploy/prism-jobq.service`) polls every 30 s. It treats a node as busy if any
+  `prism-openmc` container is pinned to it, and starts the first ready job (dependencies done,
+  run directory not in use) on a free node. That job runs as a detached
+  `NUMA_NODE=n DOCKER_NAME=jobq-<id> ./run_openmc.sh …`, and its exit code lands in
+  `queue/jobs/<id>.exit`. Backends are pluggable (`BACKENDS`): `local` is the only one so far,
+  and a cloud backend would implement the same `busy` / `launch` / `poll` / `kill`.
 - Cross sections are evaluated at operating temperature (`settings.temperature =
   interpolation`). `_require_temperatures` refuses to build a model with any material
   left at the 293.6 K default.
@@ -460,6 +467,7 @@ Two details of how the analysis tools compute their numbers:
 | `test_absorbers.py` | Absorber designs fit, B₄C density, translation places the bundle |
 | `test_reload_modes.py` | Enriched-U fabrication; HALEU once-through and HALEU → TRU knobs |
 | `test_shuffle.py` | Symmetry groups, symmetric stagger, slot conservation and ordering per strategy, runner hook |
+| `test_jobq.py` | Queue scheduling: free-node fill, hand-started containers, pinned nodes, dependencies, run-dir guard, pause/hold/cloud |
 | `test_smeared.py` | Smeared copies conserve atoms; area fractions match the pin geometry |
 
 ## 8. Known gaps and sharp edges

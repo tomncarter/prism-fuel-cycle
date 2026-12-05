@@ -45,3 +45,4 @@ article/*
 # Figures are regenerated from runs (python -m fuel_cycle.*, article_figures.py, visualize_geometry.py)
 figures/*
 !figures/README.md
+queue/

@@ -21,7 +21,9 @@ NODE_CPUS="$(lscpu -p=CPU,CORE,NODE | grep -v '^#' | awk -F, -v n="${NUMA_NODE}"
 NODE_NCPU="$(echo "${NODE_CPUS}" | tr ',' '\n' | wc -l)"
 THREADS="${THREADS:-${NODE_NCPU}}"
 
+# DOCKER_NAME=<name> names the container (jobq.py uses jobq-<id>, so it can stop it exactly).
 docker run --rm \
+  ${DOCKER_NAME:+--name "${DOCKER_NAME}"} \
   --shm-size=2g \
   --cpuset-cpus="${NODE_CPUS}" \
   --cpuset-mems="${NUMA_NODE}" \

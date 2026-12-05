@@ -1,0 +1,21 @@
+# systemd user unit for the job-queue scheduler (jobq.py run).  Install:
+#   cp deploy/prism-jobq.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-jobq
+#   journalctl --user -u prism-jobq -f          # what it started / finished
+# KillMode=process: stopping or restarting the scheduler leaves running jobs alone
+# (they run detached and report through queue/jobs/<id>.exit).
+# `sg docker`: the user manager keeps the groups it started with, so if it predates your
+# joining the docker group, services can't reach /var/run/docker.sock (docker exits 1).
+[Unit]
+Description=PRISM OpenMC job queue (starts queued jobs on free NUMA nodes)
+After=docker.service
+
+[Service]
+WorkingDirectory=%h/prism-fuel-cycle
+ExecStart=/usr/bin/sg docker -c "exec /usr/bin/python3 %h/prism-fuel-cycle/jobq.py run --interval 30"
+KillMode=process
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -226,6 +226,24 @@ install `deploy/prism-dashboard.service` as a systemd user unit (steps in the fi
 python3 status_dashboard.py --serve --host 0.0.0.0     # or the systemd unit
 ```
 
+### Job queue
+
+`jobq.py` keeps a list of runs and starts the next one whenever a NUMA node is free. A node
+counts as busy while any `prism-openmc` container is pinned to it, including runs started by
+hand. Jobs can wait for other jobs (`--after`), be pinned to a node, held, reordered or
+retried. A cycle run never starts while another container is writing the same run directory.
+Jobs run detached, so restarting the scheduler doesn't stop them. The queue appears on the
+dashboard. `kick` marks a waiting job for the cloud; no cloud backend exists yet, so such
+jobs just wait.
+
+```bash
+python3 jobq.py add -- python -m fuel_cycle.cycle_runner core_loadouts/prism_breakeven_k103.json \
+    --pins --axial-zones 5 --profile burnup --cycles 20
+python3 jobq.py add --after 1 -- python -m fuel_cycle.burnup_map runs/<run>
+python3 jobq.py list            # also: show, log, hold, release, top, move, cancel [--kill], retry, kick, pause, resume
+python3 jobq.py run             # scheduler; permanently: deploy/prism-jobq.service
+```
+
 ## Code layout
 
 `ARCHITECTURE.md` explains how these pieces fit together, with data-flow diagrams for each

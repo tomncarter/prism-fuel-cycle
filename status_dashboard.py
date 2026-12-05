@@ -605,6 +605,48 @@ def run_block(r: dict, targets: dict, open_: bool) -> str:
     return (f'<details{" open" if open_ else ""}><summary>{"".join(head)}</summary>{"".join(body)}</details>')
 
 
+def queue_section() -> str:
+    """Queued / running / last-24 h jobs from queue/queue.json (written by jobq.py)."""
+    try:
+        doc = json.loads((ROOT / "queue" / "queue.json").read_text())
+    except (OSError, ValueError):
+        return "<h2>Job queue</h2><p class='empty'>No queue yet (python3 jobq.py add -- …).</p>"
+    paused = (ROOT / "queue" / "PAUSED").exists()
+    by_id = {j["id"]: j for j in doc["jobs"]}
+    recent = time.time() - 86400
+    rows = [j for j in doc["jobs"] if j["state"] in ("queued", "held", "running")
+            or (j.get("ended_at") and datetime.fromisoformat(j["ended_at"]).timestamp() > recent)]
+    look = {"running": ("running", "running"), "queued": ("pending", "queued"), "held": ("na", "held"),
+            "done": ("pass", "done"), "failed": ("fail", "failed"), "cancelled": ("stopped", "cancelled")}
+    out = ["<h2>Job queue" + (" " + chip("stopped", "paused") if paused else "") + "</h2>"]
+    if not rows:
+        return out[0] + "<p class='empty'>Queue empty.</p>"
+    out.append("<table><tr><th>#</th><th>State</th><th>Node</th><th>Name</th><th>Note</th><th>Command</th></tr>")
+    for j in rows:
+        note = ""
+        if j["state"] == "queued":
+            deps = [by_id[d] for d in j.get("after", []) if d in by_id]
+            if j.get("target", "local") != "local":
+                note = f"waiting for {j['target']} backend"
+            elif any(d["state"] in ("failed", "cancelled") for d in deps):
+                note = "a dependency did not finish"
+            elif any(d["state"] != "done" for d in deps):
+                note = "after " + ", ".join(f"#{d['id']}" for d in deps if d["state"] != "done")
+            else:
+                note = "paused" if paused else "waiting for a free node"
+        elif j["state"] == "running":
+            note = f"up {dur(time.time() - datetime.fromisoformat(j['started_at']).timestamp())}"
+        elif j["state"] == "failed":
+            note = f"exit {j.get('exit_code')}"
+        st, label = look.get(j["state"], ("na", j["state"]))
+        node = j.get("node_used", j.get("node", "any"))
+        out.append(f"<tr><td class='num'>{j['id']}</td><td>{chip(st, label)}</td><td>{esc(node)}</td>"
+                   f"<td class='mono'>{esc(j['name'])}</td><td>{esc(note)}</td>"
+                   f"<td class='mono'>{esc(' '.join(j['argv']))}</td></tr>")
+    out.append("</table>")
+    return "".join(out)
+
+
 def build_html(refresh: int | None = None) -> str:
     sysinfo = system_info()
     js = jobs()
@@ -657,6 +699,9 @@ def build_html(refresh: int | None = None) -> str:
         out.append("</table>")
     else:
         out.append("<p class='empty'>No OpenMC containers running.</p>")
+
+    # ---- job queue (jobq.py)
+    out.append(queue_section())
 
     # ---- missions
     out.append("<h2>Missions</h2>")

@@ -1,0 +1,10 @@
+[Unit]
+Description=Morning PRISM post-processing
+
+[Timer]
+OnCalendar=*-*-* 06:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

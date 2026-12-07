@@ -118,6 +118,14 @@ python3 jobq.py list | log ID | cancel ID [--kill] | retry ID | pause | resume
 python3 jobq.py run                      # scheduler; permanent: deploy/prism-jobq.service (KillMode=process)
 ```
 
+Morning post-processing (host Python, stdlib only; timer `deploy/prism-process.{service,timer}`, 06:00):
+reruns `postprocess.py` if any single run is new/changed and `fuel_cycle.burnup_map` for cycle runs whose
+`burnup/burnup.parquet` is older than their newest complete cycle. Skips runs a container is still writing.
+State `logs/processed_runs.json`, status `logs/process_status.json`, log `logs/process_new_runs.log`.
+```bash
+python3 process_new_runs.py [--dry-run] [--force]
+```
+
 Axial power (`power_axial` tally; runs made before 2026-11-29 lack it) and article figures:
 ```bash
 ./run_openmc.sh python plot_axial_power.py runs/<run> [--cycle N]   # → figures/axial/

@@ -1,0 +1,15 @@
+# Morning post-processing of new/finished runs (process_new_runs.py), started by
+# prism-process.timer.  Install:
+#   cp deploy/prism-process.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-process.timer
+#   systemctl --user start prism-process      # run one now
+# `sg docker`: see prism-jobq.service (the user manager may predate the docker group).
+[Unit]
+Description=Post-process PRISM runs finished since the last pass
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/prism-fuel-cycle
+ExecStart=/usr/bin/sg docker -c "exec /usr/bin/python3 %h/prism-fuel-cycle/process_new_runs.py >> %h/prism-fuel-cycle/logs/process_new_runs.log 2>&1"
+Nice=10

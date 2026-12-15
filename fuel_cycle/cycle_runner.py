@@ -51,7 +51,7 @@ import openmc.deplete
 
 from core_maps.loader import load_axial, load_core, load_pin_level, AssemblyPosition
 from build_prism_core import build_model_per_assembly, RUN_PROFILES, CHAIN_FILE, POWER_MWth
-from geometry.absorbers import rods_from_types
+from geometry.absorbers import RodSpec, absorber_universe, rods_from_types
 from geometry.params import AssemblyGeom
 from materials.tier1_homog import make_materials_from_loadout, pin_lattice_for, PU_VECTORS, U_VECTORS
 from fuel_cycle.state import CycleState, InCoreEntry, CycleRecord, assembly_id
@@ -136,6 +136,18 @@ class CycleRunnerConfig:
     # Pin-level runs: "smeared" searches on a homogenised copy of the same core (fast; the
     # pin/smeared k bias is measured each cycle and taken off the target), "same" on the pin model
     search_model: str = "smeared"
+
+    # Rod programme: before every depletion step the control bank (rod_bank: assembly
+    # types with an "absorber") is moved to hold k = rod_k_target, searched on the search
+    # model at search_profile.  The reload search then targets k_target with the bank out,
+    # so k_target is the excess reactivity the bank holds down.  Off: rods stay at the
+    # loadout's "insertion" for the whole cycle.
+    rod_program: bool = False
+    rod_bank: tuple = ("control",)
+    rod_k_target: float = 1.0
+    rod_tol_pcm: float = 100.0
+    rod_slope: float = 0.05               # first-guess dk per unit withdrawal (bank worth)
+    rod_max_iter: int = 6
 
     # Convergence (T7.1 / T7.3)
     equilibrium_window: int = 3            # cycles to check for stability
@@ -272,6 +284,49 @@ def _compute_cr(cycle_dir: str, timesteps: list[float]) -> Optional[float]:
     return prod / dest if dest > 0.0 else None
 
 
+class _FreshRestartCECM(openmc.deplete.CECMIntegrator):
+    """
+    CECM that starts a continued run with a new transport solve instead of reusing
+    the saved reaction rates: the rod programme moves the bank between steps, so the
+    saved rates (old position) are stale.  The solve overwrites the restart point's
+    entry in depletion_results.h5 (k-eff at the new rod position).
+    """
+
+    def _get_bos_data_from_restart(self, source_rate, bos_conc):
+        return self._get_bos_data_from_operator(0, source_rate, bos_conc)
+
+
+MATERIAL_ID_BASE = 1_000_000
+
+
+def _pin_material_ids(per_asm_mats: dict, cycle_dir: str, others=()) -> None:
+    """
+    Give the depletable materials ids that survive a restart.  OpenMC matches a
+    continued depletion to its results by material id, and auto ids depend on how
+    many materials the process made before (a resumed process makes fewer, so ids
+    shift: the KeyError of jobq #11).  Reuse the ids in this cycle's materials.xml
+    when it names every material (runs started before this fix), else number the
+    names in sorted order from MATERIAL_ID_BASE.  Any of `others` (the structural
+    materials in the same model) holding one of those ids is renumbered.
+    """
+    mats = [m for zones in per_asm_mats.values() for m in zones]
+    saved = {}
+    xml = os.path.join(cycle_dir, "materials.xml")
+    if os.path.exists(xml):
+        import xml.etree.ElementTree as ET
+        saved = {e.get("name"): int(e.get("id")) for e in ET.parse(xml).getroot().iter("material")}
+    use_saved = all(m.name in saved for m in mats)
+    order = {n: i for i, n in enumerate(sorted(m.name for m in mats))}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", openmc.IDWarning)
+        for m in mats:
+            m.id = saved[m.name] if use_saved else MATERIAL_ID_BASE + order[m.name]
+        taken = {m.id for m in mats}
+        for m in others:
+            if m.id in taken:
+                m.id = None   # next free id
+
+
 # ---------------------------------------------------------------------------
 # Main runner
 # ---------------------------------------------------------------------------
@@ -326,6 +381,7 @@ class CycleRunner:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._load_loadout()
         self._check_model_detail()
+        self._check_rod_program()
 
         state = self._load_or_initialize_state()
         self._write_run_config(state, n_cycles)
@@ -392,6 +448,8 @@ class CycleRunner:
             "k_max": cfg.k_max,
             "reload_mode": cfg.reload_mode,
             "shuffle": cfg.shuffle,
+            "rod_program": ({"bank": list(cfg.rod_bank), "k_target": cfg.rod_k_target}
+                            if cfg.rod_program else None),
             "external_feed": cfg.nfrc.external_feed,
             "pin_level": bool(cfg.pin_level),
             "axial_zones": self._n_zones,
@@ -600,16 +658,13 @@ class CycleRunner:
             os.chdir(orig_dir)
         return dep_h5
 
-    def _run_one_cycle(self, state: CycleState, cycle: int) -> CycleRecord:
-        """Build model, run depletion, update state, return CycleRecord."""
-        cycle_dir = self._cycle_dir(cycle)
-        prof = RUN_PROFILES[self.cfg.profile]
-
-        # ---- Build per-assembly materials and model -------------------------
-        per_asm_mats = self._build_per_assembly_mats(state.in_core, cycle)
-        model = build_model_per_assembly(
-            positions=self._positions_for(state.in_core),
-            per_asm_fuel_mats=per_asm_mats,
+    def _model(self, in_core: dict, mats: dict, profile: str, rods: dict,
+               smeared: bool = False) -> openmc.Model:
+        """The core with `mats` ({assembly: [zone materials]}) and absorbers at `rods`."""
+        prof = RUN_PROFILES[profile]
+        return build_model_per_assembly(
+            positions=self._positions_for(in_core),
+            per_asm_fuel_mats=mats,
             base_mats_dict=self._base_mats_dict,
             settings_override={
                 "particles": prof["particles"],
@@ -617,9 +672,156 @@ class CycleRunner:
                 "inactive":  prof["inactive"],
             },
             axial=self._axial,
-            pin_lattices=self._pin_lattices,
-            rods=rods_from_types(self._asm_types),
+            pin_lattices=None if smeared else self._pin_lattices,
+            rods=rods,
         )
+
+    # ------------------------------------------------------------ rod programme
+
+    @property
+    def _bank_types(self) -> list[str]:
+        """Assembly types moved by the rod programme (those of rod_bank with an absorber)."""
+        return [t for t in self.cfg.rod_bank if "absorber" in self._asm_types.get(t, {})]
+
+    def _rods(self, bank_insertion: Optional[float] = None) -> dict:
+        """Absorbers at the loadout's insertions, the bank at bank_insertion if given."""
+        rods = rods_from_types(self._asm_types)
+        if bank_insertion is not None:
+            for t in self._bank_types:
+                u = absorber_universe(t)
+                rods[u] = replace(rods[u], insertion=bank_insertion)
+        return rods
+
+    def _check_rod_program(self) -> None:
+        if not self.cfg.rod_program:
+            return
+        if not self._bank_types:
+            raise ValueError(
+                f"rod programme: none of the bank types {list(self.cfg.rod_bank)} is an "
+                f"assembly type with an \"absorber\" in {self.loadout_path} (pinned, movable "
+                f"absorbers, geometry/absorbers.py); the u_control / u_control_withdrawn "
+                f"universes cannot move")
+        print(f"  rod programme: bank {self._bank_types} holds k = {self.cfg.rod_k_target} "
+              f"(reload search targets {self.cfg.k_target} with the bank out)")
+
+    def _rod_search(self, in_core: dict, mats: dict, cycle: int, workdir: Path,
+                    x0: float, bias: float) -> dict:
+        """
+        Bank insertion that holds k = rod_k_target for the core in `mats`, searched
+        on the search model (smeared copy for pin-level runs, target corrected by the
+        pin/smeared bias).  The search variable is withdrawal w = 1 - insertion, so k
+        rises with w.  A bank that cannot reach the target stops at its end:
+        status "withdrawn" (subcritical with the bank out) or "inserted" (still
+        supercritical fully in); "noise" = no accepted point, closest one used.
+        """
+        cfg = self.cfg
+        if self._smeared_search:
+            mats = Smearer(self._base_mats_dict).smear(
+                mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
+        target = cfg.rod_k_target - bias
+        n_iter = 0
+
+        def evaluate(w: float) -> tuple[float, float]:
+            nonlocal n_iter
+            wd = workdir / f"iter_{n_iter:02d}"
+            n_iter += 1
+            wd.mkdir(parents=True, exist_ok=True)
+            model = self._model(in_core, mats, cfg.search_profile, self._rods(1.0 - w),
+                                smeared=self._smeared_search)
+            with openmc.StatePoint(model.run(cwd=str(wd))) as sp:
+                k = sp.keff
+            print(f"  rod search: insertion {1.0 - w:.3f} -> k = {k.n:.5f} ± {k.s:.5f}")
+            return k.n, k.s
+
+        res = secant_search(evaluate, target, x0=1.0 - x0, tol_pcm=cfg.rod_tol_pcm,
+                            max_iter=cfg.rod_max_iter, bounds=(0.0, 1.0), slope=cfg.rod_slope)
+        shutil.rmtree(workdir, ignore_errors=True)
+        status = "converged"
+        if not res.converged:
+            out = [p for p in res.history if p.x >= 1.0 and p.k < target]
+            inn = [p for p in res.history if p.x <= 0.0 and p.k > target]
+            if out:
+                res, status = out[-1], "withdrawn"
+            elif inn:
+                res, status = inn[-1], "inserted"
+                print(f"  WARNING: bank fully inserted and k = {res.k:.5f} > {target:.5f}")
+            else:
+                status = "noise"
+        return {"insertion": round(1.0 - res.x, 5), "k_search": res.k, "k_search_unc": res.k_unc,
+                "search_target": target, "status": status, "evaluations": n_iter}
+
+    def _deplete_with_rods(self, state: CycleState, cycle: int,
+                           per_asm_mats: dict) -> tuple[str, list]:
+        """
+        Deplete one step at a time, moving the bank before each step to hold
+        k = rod_k_target.  Each step continues depletion_results.h5 with a fresh
+        transport solve at the new position (_FreshRestartCECM); only the last step
+        runs the end-of-cycle solve.  The per-step positions go to rod_program.json,
+        which a resumed run truncates to the steps already in the results.
+        Returns (results path, rod log).
+        """
+        cfg = self.cfg
+        cycle_dir = self._cycle_dir(cycle)
+        timesteps = cfg.timesteps
+        dep_h5 = os.path.join(cycle_dir, "depletion_results.h5")
+        log_path = Path(cycle_dir) / "rod_program.json"
+        done, prev = 0, None
+        if os.path.exists(dep_h5):
+            prev = openmc.deplete.Results(dep_h5)
+            done = len(prev) - 1
+        log = json.loads(log_path.read_text())["steps"][:done] if log_path.exists() else []
+        if done >= len(timesteps):
+            print(f"  Depletion already complete ({done} steps); reusing results")
+            return dep_h5, log
+        if done:
+            print(f"  Resuming rod-programme depletion at step {done}/{len(timesteps)}")
+        bias = self._search_bias(state)
+        last = log[-1]["insertion"] if log else self._last_bank_insertion(state)
+
+        for i in range(done, len(timesteps)):
+            mats = per_asm_mats if prev is None else self._regroup(
+                self._export(cycle_dir, prev, -1), state.in_core)
+            pos = self._rod_search(state.in_core, mats, cycle,
+                                   Path(cycle_dir) / "rod_search", last, bias)
+            last = pos["insertion"]
+            print(f"  step {i}/{len(timesteps)}: bank at {last:.3f} ({pos['status']})")
+            model = self._model(state.in_core, per_asm_mats, cfg.profile, self._rods(last))
+            orig_dir = os.getcwd()
+            os.chdir(cycle_dir)
+            try:
+                operator = openmc.deplete.CoupledOperator(model, cfg.chain_file, prev_results=prev)
+                _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
+                                  timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
+            finally:
+                os.chdir(orig_dir)
+            prev = openmc.deplete.Results(dep_h5)
+            k = prev.get_keff()[1][i]   # this step's BOS solve, at the new bank position
+            log.append({"step": i, "days": timesteps[i], **pos,
+                        "k": float(k[0]), "k_unc": float(k[1])})
+            log_path.write_text(json.dumps({"rod_k_target": cfg.rod_k_target,
+                                            "bank": self._bank_types, "steps": log}, indent=1))
+        return dep_h5, log
+
+    def _regroup(self, by_name: dict, in_core: dict) -> dict:
+        """{material name: Material} -> {assembly: [zone materials]}."""
+        return {mid: [by_name[n] for n in self._zone_names(mid)] for mid in in_core}
+
+    def _last_bank_insertion(self, state: CycleState) -> float:
+        """Start a cycle's first rod search from the last cycle's BOC position."""
+        for r in reversed(state.cycle_records):
+            if r.rod_insertion:
+                return r.rod_insertion[0]
+        return 0.5
+
+    def _run_one_cycle(self, state: CycleState, cycle: int) -> CycleRecord:
+        """Build model, run depletion, update state, return CycleRecord."""
+        cycle_dir = self._cycle_dir(cycle)
+
+        # ---- Build per-assembly materials and model -------------------------
+        per_asm_mats = self._build_per_assembly_mats(state.in_core, cycle)
+        _pin_material_ids(per_asm_mats, cycle_dir, self._base_mats_dict.values())
+        model = self._model(state.in_core, per_asm_mats, self.cfg.profile,
+                            rods_from_types(self._asm_types))
         model.export_to_xml(directory=cycle_dir)
         with open(os.path.join(cycle_dir, "positions.json"), "w") as f:   # where each assembly sits
             json.dump({mid: dict(slot=e.position_id, q=e.q, r=e.r)
@@ -631,7 +833,12 @@ class CycleRunner:
             state.add_to_ledger("initial_u", sum(boc_hm.values()) - _tru_g(boc_hm))
 
         # ---- Run depletion and extract results ------------------------------
-        results = openmc.deplete.Results(self._deplete(model, cycle_dir))
+        rod_log = []
+        if self.cfg.rod_program:
+            dep_h5, rod_log = self._deplete_with_rods(state, cycle, per_asm_mats)
+        else:
+            dep_h5 = self._deplete(model, cycle_dir)
+        results = openmc.deplete.Results(dep_h5)
         boec_k, boec_u, eoec_k, eoec_u = _read_keff(results)
 
         boc_mats = self._export(cycle_dir, results, 0)
@@ -703,6 +910,8 @@ class CycleRunner:
             reload_tru_frac=fab_totals["tru_frac"],
             predicted_boec_keff=predicted,
             search_model="smeared" if self._smeared_search else "same",
+            rod_insertion=[e["insertion"] for e in rod_log],
+            boec_search_keff=rod_log[0]["k_search"] if rod_log and rod_log[0]["step"] == 0 else None,
         )
 
     def _update_burn(self, state: CycleState, boc_mats: dict, eoc_mats: dict) -> None:
@@ -764,7 +973,8 @@ class CycleRunner:
             in_core.update({e.material_id: e for e in fresh})
             workdir = search_root / f"iter_{n_iter:02d}"
             n_iter += 1
-            k, k_unc = self._transport_keff(in_core, cycle + 1, workdir)
+            k, k_unc = self._transport_keff(in_core, cycle + 1, workdir, rods=(
+                self._rods(0.0) if self.cfg.rod_program else None))   # bank out: k_target = excess
             print(f"  reload search: scale {scale:.5f} -> k = {k:.5f} ± {k_unc:.5f}")
             return k, k_unc
 
@@ -843,14 +1053,20 @@ class CycleRunner:
 
     def _search_bias(self, state: CycleState) -> float:
         """
-        Mean (pin-model BOEC k - smeared search prediction) over the last 3 reloads;
-        0 when searches run on the run's own model or no pair exists yet.
+        Mean (pin-model BOEC k - smeared search k) over the last 3 cycles; 0 when
+        searches run on the run's own model or no pair exists yet.  The pair is the
+        rod search's BOC k at the chosen bank position when the cycle has one (the
+        pin BOEC k is then rods-in), else the previous reload search's prediction.
         """
         if not self._smeared_search:
             return 0.0
         recs = state.cycle_records
-        d = [b.boec_keff - a.predicted_boec_keff for a, b in zip(recs, recs[1:])
-             if a.predicted_boec_keff is not None and a.search_model == "smeared"]
+        d = []
+        for a, b in zip([None] + recs, recs):
+            if b.boec_search_keff is not None:
+                d.append(b.boec_keff - b.boec_search_keff)
+            elif a is not None and a.predicted_boec_keff is not None and a.search_model == "smeared":
+                d.append(b.boec_keff - a.predicted_boec_keff)
         return sum(d[-3:]) / len(d[-3:]) if d else 0.0
 
     def _transport_keff(self, in_core: dict, cycle: int, workdir: Path,
@@ -860,25 +1076,14 @@ class CycleRunner:
         search model (smeared copy for pin-level runs, see _smeared_search).
         rods: universe -> RodSpec overriding the loadout's insertions (rod searches).
         """
-        prof = RUN_PROFILES[self.cfg.search_profile]
         workdir.mkdir(parents=True, exist_ok=True)
         mats = self._build_per_assembly_mats(in_core, cycle)
         if self._smeared_search:
             mats = Smearer(self._base_mats_dict).smear(
                 mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
-        model = build_model_per_assembly(
-            positions=self._positions_for(in_core),
-            per_asm_fuel_mats=mats,
-            base_mats_dict=self._base_mats_dict,
-            settings_override={
-                "particles": prof["particles"],
-                "batches":   prof["batches"],
-                "inactive":  prof["inactive"],
-            },
-            axial=self._axial,
-            pin_lattices=None if self._smeared_search else self._pin_lattices,
-            rods=rods if rods is not None else rods_from_types(self._asm_types),
-        )
+        model = self._model(in_core, mats, self.cfg.search_profile,
+                            rods if rods is not None else rods_from_types(self._asm_types),
+                            smeared=self._smeared_search)
         with openmc.StatePoint(model.run(cwd=str(workdir))) as sp:
             k = sp.keff
         return k.n, k.s
@@ -1036,6 +1241,11 @@ if __name__ == "__main__":
     ap.add_argument("--search-model", choices=("smeared", "same"), default="smeared",
                     help="pin-level runs: search on a smeared copy of the core, bias-corrected "
                          "(default), or on the pin model itself")
+    ap.add_argument("--rods", action=argparse.BooleanOptionalAction, default=None,
+                    help="rod programme: move the control bank before every depletion step to "
+                         "hold k = --rod-k-target (default: the loadout's fuel_cycle.rod_program)")
+    ap.add_argument("--rod-k-target", type=float,
+                    help="k-eff the bank holds (default: the loadout's fuel_cycle.rod_k_target, else 1.0)")
     ap.add_argument("--max-step-days", type=float, default=60.0,
                     help="longest depletion step after the short leading steps (default: 60)")
     ap.add_argument("--pins", action="store_true", default=None,
@@ -1053,8 +1263,10 @@ if __name__ == "__main__":
     pin_level = opts.pins if opts.pins is not None else load_pin_level(opts.loadout)
     n_zones = opts.axial_zones or load_axial(opts.loadout).axial_zones
     shuffle = opts.shuffle or mission.get("shuffle", "in_place")
+    rod_program = bool(pick(opts.rods, "rod_program", False))
     detail = (("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
-              + ("" if shuffle == "in_place" else f"__sh-{shuffle}"))
+              + ("" if shuffle == "in_place" else f"__sh-{shuffle}")
+              + ("__rods" if rod_program else ""))
     run_dir = opts.run_dir or (
         f"runs/{name}__cycles{detail}" if opts.profile == "standard"
         else f"runs/{name}__cycles{detail}__{opts.profile}"
@@ -1076,6 +1288,9 @@ if __name__ == "__main__":
         search_model=opts.search_model,
         pin_level=pin_level,
         axial_zones=n_zones,
+        rod_program=rod_program,
+        rod_bank=tuple(mission.get("rod_bank", ["control"])),
+        rod_k_target=pick(opts.rod_k_target, "rod_k_target", 1.0),
     )
     print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "
           f"k target {cfg.k_target} (max {cfg.k_max})")

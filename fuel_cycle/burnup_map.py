@@ -110,6 +110,12 @@ def _cycle_table(cycle: int, d: Path) -> pd.DataFrame:
             hm_eoc_kg=float(a1[i] @ hm_amu) / AVOGADRO / 1000.0,
             fissions=float(a0[i].sum() - a1[i].sum()),
         ))
+    if not rows:
+        # materials.xml no longer describes this depletion (e.g. rewritten by a failed resume
+        # before 2026-12-08, jobq #11): the ids in depletion_results.h5 match none of its names.
+        print(f"WARNING: {d}: no depletion material id in materials.xml matches an assembly; "
+              "cycle skipped", flush=True)
+        return pd.DataFrame()
     df = pd.DataFrame(rows)
     total = df["fissions"].clip(lower=0).sum()
     df["energy_mwd"] = energy_mwd * df["fissions"].clip(lower=0) / total if total > 0 else 0.0
@@ -128,6 +134,8 @@ def burnup_table(run: Path) -> pd.DataFrame:
     if not cycles:
         raise SystemExit(f"{run}: no cycle_NNN/ directories with depletion results")
     df = pd.concat([_cycle_table(c, d) for c, d in cycles], ignore_index=True)
+    if df.empty:
+        raise SystemExit(f"{run}: no cycle's depletion materials match its materials.xml")
 
     # HM mass at loading: BOC mass in the cycle it was loaded, else its first cycle here
     first_seen = df.sort_values("cycle").groupby("material").first()

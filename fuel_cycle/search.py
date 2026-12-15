@@ -60,6 +60,7 @@ def secant_search(
     max_iter: int = 8,
     bounds: tuple[float, float] = (0.2, 2.0),
     worth: float = 0.6,
+    slope: float | None = None,
 ) -> SearchResult:
     """
     Find x with k(x) = target, where evaluate(x) -> (k, 1σ) is a Monte Carlo
@@ -68,7 +69,9 @@ def secant_search(
     The first step assumes a fissile worth of dk/k = worth × dx/x (~0.5–0.7 in
     fast cores); later steps are secants through the two latest points.  A
     non-positive secant slope (statistical noise swamping a small step) falls
-    back to the worth estimate.
+    back to the worth estimate.  With `slope` (dk/dx, > 0) the first and fallback
+    steps are linear instead: x + (target - k) / slope (rod withdrawal, where
+    x = 0 is a valid point and the multiplicative worth step would stall).
 
     Returns the accepted point, or the closest point with converged=False if
     max_iter runs out or the step is pinned at a bound.
@@ -87,6 +90,8 @@ def secant_search(
         return abs(p.k - target) <= max(tol_pcm * 1e-5, 2.0 * p.k_unc)
 
     def worth_step(p: SearchPoint) -> float:
+        if slope is not None:
+            return clamp(p.x + (target - p.k) / slope)
         return clamp(p.x * (1.0 + (target - p.k) / (p.k * worth)))
 
     def done(p: SearchPoint, ok: bool) -> SearchResult:
@@ -103,8 +108,8 @@ def secant_search(
         cur = run(x)
         if accepted(cur):
             return done(cur, True)
-        slope = (cur.k - prev.k) / (cur.x - prev.x)
-        x = clamp(cur.x + (target - cur.k) / slope) if slope > 0.0 else worth_step(cur)
+        sec = (cur.k - prev.k) / (cur.x - prev.x)
+        x = clamp(cur.x + (target - cur.k) / sec) if sec > 0.0 else worth_step(cur)
         prev = cur
 
     best = min(history, key=lambda p: abs(p.k - target))

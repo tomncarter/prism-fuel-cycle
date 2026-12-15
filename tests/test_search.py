@@ -104,3 +104,40 @@ def test_bounds():
     assert scale_bounds(UNF)[1] == pytest.approx(0.35 / 0.227)
     assert scale_bounds(HALEU)[1] == pytest.approx(1.0)
     assert scale_bounds(WG_U)[1] == pytest.approx(2.0)
+
+
+def _rod_bank(k_out=1.03, worth=0.05, sigma=0.0, seed=3):
+    """k(w) for bank withdrawal w (0 = fully in, 1 = out): S-curve worth, k rises with w."""
+    import math
+    rng = random.Random(seed)
+    calls = []
+
+    def evaluate(w):
+        calls.append(w)
+        inserted = 1.0 - w
+        frac = inserted - math.sin(2 * math.pi * inserted) / (2 * math.pi)   # integral worth shape
+        return k_out - worth * frac + rng.gauss(0.0, sigma), sigma
+    return evaluate, calls
+
+
+def test_rod_search_linear_slope_reaches_target():
+    """Withdrawal search: the linear first step works from w = 0 (the multiplicative one can't)."""
+    evaluate, calls = _rod_bank()
+    res = secant_search(evaluate, target=1.0, x0=0.0, tol_pcm=20, bounds=(0.0, 1.0), slope=0.05)
+    assert res.converged
+    assert res.k == pytest.approx(1.0, abs=2e-4)
+    assert 0.0 < res.x < 1.0
+
+
+def test_rod_search_slope_survives_negative_secant():
+    """A noisy negative secant falls back to the linear slope step, not a stale secant value."""
+    evaluate, _ = _rod_bank(sigma=0.001, seed=11)
+    res = secant_search(evaluate, target=1.0, x0=0.5, tol_pcm=100, bounds=(0.0, 1.0), slope=0.05)
+    assert res.converged
+
+
+def test_rod_search_pinned_withdrawn_when_subcritical():
+    evaluate, _ = _rod_bank(k_out=0.99)
+    res = secant_search(evaluate, target=1.0, x0=0.5, bounds=(0.0, 1.0), slope=0.05)
+    assert not res.converged
+    assert res.x == pytest.approx(1.0)

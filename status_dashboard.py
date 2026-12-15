@@ -26,9 +26,14 @@ import json
 import math
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socket
+import subprocess
+import sys
 import time
+from urllib.parse import parse_qs, quote, urlsplit
 from datetime import datetime
 from pathlib import Path
 
@@ -107,14 +112,154 @@ def _read_bw_sample(proc, seconds: float) -> dict | None:
     return out or None
 
 
+# ---------------------------------------------------------------------------
+# GPUs (Intel xe driver: the Arc Pro B60s).  All from sysfs/hwmon and DRM fdinfo, no root needed.
+# ---------------------------------------------------------------------------
+
+GPU_NAMES = {0xE211: ("Arc Pro B60", 24)}   # PCI device id -> (name, VRAM GiB)
+
+
+def _rd(path: Path, default=None):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def _xe_devices() -> list[Path]:
+    out = []
+    for d in sorted(Path("/sys/bus/pci/drivers/xe").glob("0000:*")) if Path("/sys/bus/pci/drivers/xe").exists() else []:
+        out.append(d.resolve())
+    return out
+
+
+def _gpu_counters() -> dict[str, dict]:
+    """Cumulative counters per card: card energy (uJ) and compute-GT idle residency (ms), with the time."""
+    out = {}
+    for d in _xe_devices():
+        hw = next(iter(d.glob("hwmon/hwmon*")), None)
+        energy = None
+        if hw:
+            for e in hw.glob("energy*_input"):
+                if _rd(e.with_name(e.name.replace("_input", "_label"))) == "card":
+                    energy = int(_rd(e, "0"))
+        idle = _rd(d / "tile0/gt0/gtidle/idle_residency_ms")
+        out[d.name] = dict(t=time.monotonic(), energy=energy, idle=int(idle) if idle else None)
+    return out
+
+
+def _gpu_clients() -> dict[str, list[dict]]:
+    """Processes with a DRM fd on each xe card (only ones this user can read): pid, VRAM KiB, container."""
+    per = {}
+    for fdinfo in glob.glob("/proc/[0-9]*/fdinfo/*"):
+        try:
+            text = Path(fdinfo).read_text()
+        except OSError:
+            continue
+        if "drm-driver:\txe" not in text:
+            continue
+        kv = dict(line.split(":\t", 1) for line in text.splitlines() if ":\t" in line)
+        pdev, cid = kv.get("drm-pdev"), kv.get("drm-client-id")
+        if not pdev:
+            continue
+        pid = fdinfo.split("/")[2]
+        vram = sum(int(v.split()[0]) for k, v in kv.items() if k.startswith("drm-total-vram"))
+        per.setdefault(pdev, {})[cid] = dict(pid=int(pid), vram_kib=vram)
+    out = {}
+    for pdev, clients in per.items():
+        procs = {}
+        for c in clients.values():
+            p = procs.setdefault(c["pid"], dict(pid=c["pid"], vram_kib=0))
+            p["vram_kib"] += c["vram_kib"]
+            if "comm" not in p:
+                p["comm"] = _rd(Path(f"/proc/{c['pid']}/comm"), "?")
+                cg = _rd(Path(f"/proc/{c['pid']}/cgroup"), "") or ""
+                m = re.search(r"docker[-/]([0-9a-f]{64})", cg)
+                p["container_id"] = m.group(1) if m else None
+        out[pdev] = sorted(procs.values(), key=lambda p: -p["vram_kib"])
+    return out
+
+
+def gpu_info(c0: dict[str, dict], c1: dict[str, dict]) -> list[dict]:
+    """One dict per xe card, with busy %/power from two _gpu_counters() snapshots."""
+    clients = _gpu_clients()
+    out = []
+    for d in _xe_devices():
+        a, b = c0.get(d.name), c1.get(d.name)
+        dt = (b["t"] - a["t"]) if a and b else 0
+        busy = power = None
+        if dt > 0 and a["idle"] is not None and b["idle"] is not None:
+            busy = max(0.0, min(100.0, 100.0 * (1 - (b["idle"] - a["idle"]) / 1000.0 / dt)))
+        if dt > 0 and a["energy"] is not None and b["energy"] is not None:
+            power = (b["energy"] - a["energy"]) / 1e6 / dt
+        hw = next(iter(d.glob("hwmon/hwmon*")), None)
+        temps = {}
+        cap = fan = None
+        if hw:
+            for t in hw.glob("temp*_label"):
+                lab = _rd(t)
+                if lab in ("pkg", "vram"):
+                    v = _rd(t.with_name(t.name.replace("_label", "_input")))
+                    temps[lab] = int(v) / 1000 if v else None
+            c = _rd(hw / "power1_cap")
+            cap = int(c) / 1e6 if c else None
+            f = _rd(hw / "fan1_input")
+            fan = int(f) if f else None
+        fq = d / "tile0/gt0/freq0"
+        thr = [p.name.removeprefix("reason_") for p in fq.glob("throttle/reason_*") if _rd(p) == "1"]
+        dev_id = int(_rd(d / "device", "0x0"), 16)
+        name, vram_gib = GPU_NAMES.get(dev_id, (f"Intel GPU 8086:{dev_id:04x}", None))
+        node = _rd(d / "numa_node")
+        procs = clients.get(d.name, [])
+        out.append(dict(pci=d.name, name=name, node=node, busy=busy, power=power, cap=cap, temps=temps, fan=fan,
+                        freq=_rd(fq / "act_freq"), freq_max=_rd(fq / "max_freq"), throttle=thr,
+                        vram_used_gib=sum(p["vram_kib"] for p in procs) / 2**20, vram_gib=vram_gib, procs=procs))
+    return out
+
+
+def _gpu_container_names() -> dict[str, str]:
+    """Full container id -> name for every running container (empty if docker isn't reachable)."""
+    try:
+        r = _docker("ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}", timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
+
+
+def gpu_tile(g: dict, names: dict[str, str]) -> str:
+    busy = g["busy"]
+    who = []
+    for p in g["procs"]:
+        cname = names.get(p["container_id"] or "", (p["container_id"] or "")[:12]) if p["container_id"] else ""
+        who.append(f"{cname or p['comm']} ({p['vram_kib'] / 2**20:.1f} GiB)" if cname else
+                   f"{p['comm']} pid {p['pid']} ({p['vram_kib'] / 2**20:.1f} GiB)")
+    vram = (f"{g['vram_used_gib']:.1f} / {g['vram_gib']} GiB" if g["vram_gib"] else f"{g['vram_used_gib']:.1f} GiB")
+    vbar = (f"<div class='bar'><span style='width:{min(100, 100 * g['vram_used_gib'] / g['vram_gib']):.0f}%'></span></div>"
+            if g["vram_gib"] else "")
+    t = g["temps"]
+    temps = " · ".join(f"{k} {v:.0f} °C" for k, v in t.items() if v is not None)
+    power = (f"{g['power']:.0f} W" if g["power"] is not None else "? W") + (f" / {g['cap']:.0f} W cap" if g["cap"] else "")
+    thr = chip("fail", "throttled: " + ", ".join(g["throttle"])) if g["throttle"] else ""
+    return (f"<div class='tile'><div class='l'>{esc(g['name'])} · {esc(g['pci'][5:])} · NUMA {esc(g['node'])}</div>"
+            f"<div class='v'>{'?' if busy is None else f'{busy:.0f}%'}</div>"
+            f"<div class='bar'><span style='width:{0 if busy is None else busy:.0f}%'></span></div>"
+            f"<div class='l'>{esc(g['freq'] or '?')} / {esc(g['freq_max'] or '?')} MHz · {esc(power)}</div>"
+            f"<div class='l'>{esc(temps)}" + (f" · fan {g['fan']} rpm" if g["fan"] is not None else "") + "</div>"
+            f"<div class='l' style='margin-top:8px'>VRAM {esc(vram)}</div>{vbar}"
+            + (f"<div>{thr}</div>" if thr else "")
+            + f"<div class='l' style='margin-top:6px'>{esc(', '.join(who) or 'idle')}</div></div>")
+
+
 def system_info() -> dict:
     nodes = {}
     for d in sorted(glob.glob("/sys/devices/system/node/node[0-9]*")):
         nodes[int(d.rsplit("node", 1)[1])] = _cpulist(Path(d, "cpulist").read_text())
     bw_proc = _start_bw_sample(1.0)
     t0 = _cpu_times()
+    g0 = _gpu_counters()
     time.sleep(0.5)
     t1 = _cpu_times()
+    g1 = _gpu_counters()
     bw = _read_bw_sample(bw_proc, 1.0)
     busy = {}
     for n, cpus in nodes.items():
@@ -134,6 +279,7 @@ def system_info() -> dict:
         bw_available=bw is not None,
         mem_total=mem.get("MemTotal", 0), mem_avail=mem.get("MemAvailable", 0),
         disk_total=du.total / 2**30, disk_free=du.free / 2**30,
+        gpus=gpu_info(g0, g1),
     )
 
 
@@ -178,8 +324,9 @@ def _cycle_run_dir(args: list[str]) -> str | None:
     zones = int(_opt(rest, "--axial-zones") or doc.get("axial_zones", 1))
     profile = _opt(rest, "--profile") or "standard"
     shuffle = _opt(rest, "--shuffle") or doc.get("fuel_cycle", {}).get("shuffle", "in_place")
+    rods = ("--rods" in rest or bool(doc.get("fuel_cycle", {}).get("rod_program"))) and "--no-rods" not in rest
     detail = (("__pins" if pins else "") + (f"__z{zones}" if zones > 1 else "")
-              + ("" if shuffle == "in_place" else f"__sh-{shuffle}"))
+              + ("" if shuffle == "in_place" else f"__sh-{shuffle}") + ("__rods" if rods else ""))
     name = Path(loadout).stem
     return f"{name}__cycles{detail}" + ("" if profile == "standard" else f"__{profile}")
 
@@ -193,7 +340,7 @@ def jobs() -> list[dict]:
             argv = Path(p, "cmdline").read_bytes().split(b"\0")
             argv = [a.decode(errors="replace") for a in argv if a]
             if len(argv) < 3 or Path(argv[0]).name != "docker" or argv[1] != "run" \
-                    or "prism-openmc" not in argv:
+                    or "prism-openmc" not in argv or JUPYTER_CONTAINER in argv:
                 continue
             stat = Path(p, "stat").read_text().rsplit(")", 1)[1].split()
             started = boot + int(stat[19]) / clk
@@ -275,6 +422,8 @@ def run_info(run: Path, job: dict | None) -> dict:
     cdir = run / f"cycle_{current:03d}"
     sp_now = len(glob.glob(str(cdir / "openmc_simulation_n*.h5")))
     phase = ("reload search" if (cdir / "reload_search").exists()
+             else f"rod search, step {len((_read_json(cdir / 'rod_program.json') or {}).get('steps', []))}"
+             if (cdir / "rod_search").exists()
              else f"depletion {min(sp_now, n_sp)}/{n_sp} transports" if cdir.exists() else "queued")
 
     # cycle end times -> mean cycle duration (last 3)
@@ -322,7 +471,7 @@ def run_info(run: Path, job: dict | None) -> dict:
         current=current, target_cycles=target_cycles, phase=phase, status=status,
         cycle_s=cycle_s, eta_s=eta, k_target=k_target, k_max=k_max, cfg=cfg, detail=detail,
         burnup=_read_json(run / "burnup" / "burnup_summary.json"), job=job,
-        last_mtime=last_mtime, equilibrium=eq,
+        last_mtime=last_mtime, equilibrium=eq, rod=cfg.get("rod_program"),
     )
 
 
@@ -356,6 +505,12 @@ def tests(run: dict, targets: dict) -> list[tuple[str, str, str]]:
 
     if len(rec) < 2:
         out.append(("T1.1", "pending", "needs a searched reload"))
+    elif run.get("rod"):   # the bank holds k = rod target; the reload target is rods-out excess
+        k, kt = rec[-1]["boec_keff"], run["rod"]["k_target"]
+        d = (k - kt) * 1e5
+        out.append(("T1.1", "pass" if abs(d) <= 200 else "fail",
+                    f"BOEC k {k:.5f} with the bank at {(rec[-1].get('rod_insertion') or [0])[0]:.2f}, "
+                    f"{d:+.0f} pcm from the rod target {kt} (reload target {run['k_target']} rods out)"))
     else:
         k = rec[-1]["boec_keff"]
         d = (k - run["k_target"]) * 1e5
@@ -468,7 +623,273 @@ summary .rn { font-weight:600; } .charts { display:flex; flex-wrap:wrap; gap:18p
 .empty { color:var(--text-secondary); font-style:italic; }
 svg text { fill:var(--text-secondary); font-size:11px; }
 svg .dl { fill:var(--text-primary); }
+form.inline { display:inline; margin:0; }
+button, .btn { font:inherit; font-size:12px; padding:2px 10px; border-radius:6px; cursor:pointer;
+  border:1px solid var(--axis); background:var(--surface-1); color:var(--text-primary); text-decoration:none; }
+button.danger { border-color:var(--critical); color:var(--critical); }
+button.primary, .btn.primary { background:var(--series-1); border-color:var(--series-1); color:#fff; }
+.flash { margin:12px 0 0; padding:8px 12px; border-radius:6px; background:var(--surface-1);
+  box-shadow:0 0 0 1px var(--grid); white-space:pre-wrap; }
+.flash.err { box-shadow:0 0 0 1px var(--critical); }
+.form { display:grid; grid-template-columns:max-content minmax(220px, 420px) 1fr; gap:8px 14px; align-items:center;
+  background:var(--surface-1); padding:16px; border-radius:8px; box-shadow:0 0 0 1px var(--grid); }
+.form label { font-weight:500; } .form .sub { font-size:12px; }
+.form input[type=text], .form input[type=number], .form select { font:inherit; padding:3px 6px; width:100%;
+  box-sizing:border-box; background:var(--page); color:var(--text-primary); border:1px solid var(--axis); border-radius:4px; }
 """
+
+
+# ---------------------------------------------------------------------------
+# Controls (serve mode): stop a running job, add / cancel queue jobs
+# ---------------------------------------------------------------------------
+# Every POST must carry CONTROL_TOKEN, a random value made at server start and embedded in
+# the page's forms, so another web page cannot submit them (CSRF).  The page itself is
+# open to anyone who can reach the port (LAN / Tailscale): the actions are limited to
+# stopping prism-openmc containers and queueing fuel_cycle.cycle_runner commands built
+# from validated fields.  --read-only (CONTROL_TOKEN None) removes them.
+CONTROL_TOKEN: str | None = None
+# JupyterLab (deploy/prism-jupyter.service) runs in a prism-openmc container but is not a job:
+# jobs()/containers() skip it, so jobq never counts a NUMA node busy for it.  The header links
+# to it on the host the page was loaded from; --jupyter-port 0 drops the link.
+JUPYTER_CONTAINER = "prism-jupyter"
+JUPYTER_PORT = 8888
+SHUFFLES = ("in_place", "out_in", "low_leakage", "flatten")   # fuel_cycle.shuffle.STRATEGIES
+
+
+def _docker(*args: str, timeout: float = 90) -> subprocess.CompletedProcess:
+    """docker CLI; through `sg docker` when this process lacks the group (systemd unit)."""
+    cmd = ["docker", *args]
+    try:
+        import grp
+        in_group = os.geteuid() == 0 or grp.getgrnam("docker").gr_gid in os.getgroups()
+    except KeyError:
+        in_group = True
+    if not in_group:
+        cmd = ["sg", "docker", "-c", shlex.join(cmd)]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _jobq(*args: str) -> subprocess.CompletedProcess:
+    """jobq.py command (cancel --kill calls docker, so it runs with the docker group too)."""
+    cmd = [sys.executable, str(ROOT / "jobq.py"), *args]
+    try:
+        import grp
+        if os.geteuid() != 0 and grp.getgrnam("docker").gr_gid not in os.getgroups():
+            cmd = ["sg", "docker", "-c", shlex.join(cmd)]
+    except KeyError:
+        pass
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=ROOT)
+
+
+def containers() -> list[dict]:
+    """Running prism-openmc containers: id, name, NUMA node, command after the entrypoint's --."""
+    try:
+        ids = _docker("ps", "-q", "--no-trunc", "--filter", "ancestor=prism-openmc", timeout=20).stdout.split()
+        if not ids:
+            return []
+        docs = json.loads(_docker("inspect", *ids, timeout=20).stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for d in docs:
+        if d.get("Name", "").lstrip("/") == JUPYTER_CONTAINER:
+            continue
+        cmd = d.get("Config", {}).get("Cmd") or []
+        inner = cmd[cmd.index("--") + 1:] if "--" in cmd else cmd
+        out.append(dict(id=d["Id"], name=d.get("Name", "").lstrip("/"),
+                        node=d.get("HostConfig", {}).get("CpusetMems", ""), cmd=" ".join(inner)))
+    return out
+
+
+def _attach_containers(js: list[dict]) -> None:
+    """Give each docker-client job (from /proc) its container id/name, matched on node + command."""
+    cs = containers()
+    for j in js:
+        c = next((c for c in cs if c["cmd"] == j["cmd"] and c["node"] == j["node"]), None) \
+            or next((c for c in cs if c["cmd"] == j["cmd"]), None)
+        if c:
+            cs.remove(c)
+            j.update(cid=c["id"], cname=c["name"])
+
+
+def stop_container(cid: str) -> tuple[bool, str]:
+    c = next((c for c in containers() if c["id"] == cid), None)
+    if c is None:
+        return False, "That container is no longer running (or is not a prism-openmc job)."
+    m = re.fullmatch(r"jobq-(\d+)", c["name"])
+    if m:   # a queue job: cancel it there so the scheduler records it
+        r = _jobq("cancel", m.group(1), "--kill")
+        return r.returncode == 0, (r.stdout + r.stderr).strip() or f"#{m.group(1)} cancelled"
+    r = _docker("stop", "-t", "30", cid)
+    ok = r.returncode == 0
+    return ok, (f"Stopped {c['name']} ({c['cmd'][:160]}). Cycle state is saved per cycle; "
+                f"rerun the same command to resume." if ok else r.stderr.strip())
+
+
+def cancel_job(jid: str) -> tuple[bool, str]:
+    if not jid.isdigit():
+        return False, "bad job id"
+    st = next((j["state"] for j in (load_queue() or {}).get("jobs", []) if str(j["id"]) == jid), None)
+    if st is None:
+        return False, f"no job #{jid}"
+    r = _jobq("cancel", jid, *(["--kill"] if st == "running" else []))
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+def queue_action(action: str, jid: str) -> tuple[bool, str]:
+    """Restart (requeue, resuming from saved cycle state) or remove a stopped/failed/done job;
+    `remove` with id "cancelled" clears every cancelled job."""
+    if action == "remove" and jid == "cancelled":
+        r = _jobq("remove", "--cancelled")
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    if action not in ("restart", "remove") or not jid.isdigit():
+        return False, "bad request"
+    st = next((j["state"] for j in (load_queue() or {}).get("jobs", []) if str(j["id"]) == jid), None)
+    if st is None:
+        return False, f"no job #{jid}"
+    if st not in ("cancelled", "failed", "done"):
+        return False, f"#{jid} is {st}"
+    r = _jobq(action, jid)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+def loadouts() -> list[str]:
+    return sorted(p.name for p in (ROOT / "core_loadouts").glob("*.json"))
+
+
+def _field(form: dict, key: str) -> str:
+    return (form.get(key) or [""])[0].strip()
+
+
+def add_job(form: dict) -> tuple[bool, str]:
+    """Queue a fuel_cycle.cycle_runner job from the /add form (fields validated, no free text)."""
+    try:
+        lo = _field(form, "loadout")
+        if lo not in loadouts():
+            raise ValueError(f"unknown loadout {lo!r}")
+        argv = ["python", "-m", "fuel_cycle.cycle_runner", f"core_loadouts/{lo}"]
+        prof = _field(form, "profile")
+        if prof not in PROFILES:
+            raise ValueError("bad profile")
+        argv += ["--profile", prof]
+        cyc = int(_field(form, "cycles") or 20)
+        if not 1 <= cyc <= 200:
+            raise ValueError("cycles must be 1-200")
+        argv += ["--cycles", str(cyc)]
+        sp = _field(form, "search_profile")
+        if sp:
+            if sp not in PROFILES:
+                raise ValueError("bad search profile")
+            argv += ["--search-profile", sp]
+        if _field(form, "pins"):
+            argv.append("--pins")
+        z = _field(form, "axial_zones")
+        if z:
+            if not 1 <= int(z) <= 20:
+                raise ValueError("axial zones must be 1-20")
+            argv += ["--axial-zones", str(int(z))]
+        sh = _field(form, "shuffle")
+        if sh:
+            if sh not in SHUFFLES:
+                raise ValueError("bad shuffle")
+            argv += ["--shuffle", sh]
+        rods = _field(form, "rods")
+        if rods in ("on", "off"):
+            argv.append("--rods" if rods == "on" else "--no-rods")
+        for key, flag, lo_, hi in (("k_target", "--k-target", 0.9, 1.2), ("k_max", "--k-max", 0.9, 1.3),
+                                   ("rod_k_target", "--rod-k-target", 0.9, 1.1),
+                                   ("max_step_days", "--max-step-days", 1, 400)):
+            v = _field(form, key)
+            if v:
+                f = float(v)
+                if not lo_ <= f <= hi:
+                    raise ValueError(f"{key} must be in [{lo_}, {hi}]")
+                argv += [flag, repr(f)]
+        if _field(form, "no_stop"):
+            argv.append("--no-stop")
+
+        q = []
+        node = _field(form, "node") or "any"
+        if node not in ("any", "0", "1"):
+            raise ValueError("bad node")
+        q += ["--node", node]
+        tgt = _field(form, "target") or "local"
+        if tgt not in ("local", "cloud"):
+            raise ValueError("bad target")
+        q += ["--target", tgt]
+        after = _field(form, "after")
+        if after:
+            if not re.fullmatch(r"\d+(,\d+)*", after):
+                raise ValueError("after: job ids like 3 or 3,4")
+            q += ["--after", after]
+        name = _field(form, "name")
+        if name:
+            if not re.fullmatch(r"[A-Za-z0-9_.+-]{1,120}", name):
+                raise ValueError("name: letters, digits, _ . + - only")
+            q += ["--name", name]
+        if _field(form, "hold"):
+            q.append("--hold")
+        if _field(form, "top"):
+            q.append("--top")
+    except ValueError as exc:
+        return False, f"Not queued: {exc}"
+    r = _jobq("add", *q, "--", *argv)
+    return r.returncode == 0, ((r.stdout + r.stderr).strip() + "\n" + shlex.join(argv)).strip()
+
+
+def _token_input() -> str:
+    return f'<input type="hidden" name="token" value="{CONTROL_TOKEN}">'
+
+
+def post_button(action: str, fields: dict, label: str, confirm: str, cls: str = "danger") -> str:
+    if CONTROL_TOKEN is None:
+        return ""
+    hidden = "".join(f'<input type="hidden" name="{k}" value="{esc(v)}">' for k, v in fields.items())
+    return (f'<form class="inline" method="post" action="{action}" '
+            f'onsubmit="return confirm({esc(json.dumps(confirm))})">{_token_input()}{hidden}'
+            f'<button class="{cls}" type="submit">{esc(label)}</button></form>')
+
+
+def add_page(msg: str = "") -> str:
+    """Form to queue a cycle-runner job (no auto-refresh, so typing isn't lost)."""
+    missions = {Path(m["loadout"]).name for m in json.loads((ROOT / "missions.json").read_text())["missions"]}
+    los = loadouts()
+    ordered = [l for l in los if l in missions] + [l for l in los if l not in missions]
+    opt = lambda vals, sel="": "".join(f'<option value="{esc(v)}"{" selected" if v == sel else ""}>'
+                                       f'{esc(v or "(loadout default)")}</option>' for v in vals)
+    rows = [
+        ("Loadout", f'<select name="loadout">{opt(ordered)}</select>',
+         "mission loadouts first; its fuel_cycle block sets feed, reload mode, k targets, shuffle, rods"),
+        ("Profile", f'<select name="profile">{opt(PROFILES, "cycle")}</select>', "depletion transport statistics"),
+        ("Cycles", '<input type="number" name="cycles" value="5" min="1" max="200">',
+         "maximum cycles (stops early at equilibrium unless ticked below)"),
+        ("Search profile", f'<select name="search_profile">{opt([""] + list(PROFILES))}</select>',
+         "reload / rod search solves (default quick)"),
+        ("Pin level", '<input type="checkbox" name="pins" value="1">', "--pins"),
+        ("Axial zones", '<input type="number" name="axial_zones" min="1" max="20" placeholder="loadout">', "--axial-zones"),
+        ("Shuffle", f'<select name="shuffle">{opt([""] + list(SHUFFLES))}</select>', "--shuffle"),
+        ("Rod programme", f'<select name="rods">{opt(["", "on", "off"])}</select>',
+         "move the control bank each step to hold k (needs a loadout with pinned absorbers, *_rods.json)"),
+        ("k target", '<input type="text" name="k_target" placeholder="loadout">', "reload BOEC k (rods out)"),
+        ("k max", '<input type="text" name="k_max" placeholder="loadout">', "T7.4 halt"),
+        ("Rod k target", '<input type="text" name="rod_k_target" placeholder="1.0">', "k the bank holds"),
+        ("Max step days", '<input type="text" name="max_step_days" placeholder="60">', ""),
+        ("Run all cycles", '<input type="checkbox" name="no_stop" value="1">', "--no-stop"),
+        ("Node", f'<select name="node">{opt(["any", "0", "1"], "any")}</select>', "NUMA node"),
+        ("Target", f'<select name="target">{opt(["local", "cloud"], "local")}</select>', "cloud = GCE spot VM"),
+        ("After jobs", '<input type="text" name="after" placeholder="e.g. 14,15">', "start when these finish"),
+        ("Name", '<input type="text" name="name" placeholder="default: the run directory">', "log is logs/&lt;name&gt;.log"),
+        ("Hold", '<input type="checkbox" name="hold" value="1">', "queue without starting (jobq.py release ID)"),
+        ("Top of queue", '<input type="checkbox" name="top" value="1">', ""),
+    ]
+    body = "".join(f'<label>{a}</label><div>{b}</div><div class="sub">{c}</div>' for a, b, c in rows)
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8"><title>Queue a cycle run</title>'
+            f"<style>{CSS}</style></head><body><div class='viz-root'>"
+            "<h1>Queue a cycle run</h1><div class='sub'><a href='/'>← status</a> · "
+            "python -m fuel_cycle.cycle_runner via jobq.py add</div>"
+            + (f"<div class='flash err'>{esc(msg)}</div>" if msg else "")
+            + f"<h2>Job</h2><form method='post' action='/add'>{_token_input()}<div class='form'>{body}</div>"
+            "<p><button class='primary' type='submit'>Add to queue</button></p></form></div></body></html>")
 
 
 def esc(x) -> str:
@@ -553,6 +974,10 @@ def run_block(r: dict, targets: dict, open_: bool) -> str:
     variant.append(f"{d.get('axial_zones', 1)} zone" + ("s" if d.get("axial_zones", 1) > 1 else ""))
     prof = r["cfg"].get("profile") or next((p for p in PROFILES if r["name"].endswith("__" + p)), "standard")
     variant.append(f"{prof} profile")
+    if r["cfg"].get("shuffle", "in_place") != "in_place":
+        variant.append(f"{r['cfg']['shuffle']} shuffle")
+    if r.get("rod"):
+        variant.append(f"rod programme (k = {r['rod']['k_target']})")
     goal = r["target_cycles"]
     prog = f"{len(rec)}" + (f"/{goal}" if goal else "") + " cycles"
     pct = 100 * len(rec) / goal if goal else 0
@@ -580,11 +1005,21 @@ def run_block(r: dict, targets: dict, open_: bool) -> str:
               ("reload scale", f"{last.get('reload_scale', 1):.4f}"),
               ("external TRU", f"{last.get('external_tru_kg', 0):.0f} kg"),
               ("enriched U", f"{last.get('enriched_u_kg', 0):.0f} kg")]
+        if last.get("rod_insertion"):
+            ins = last["rod_insertion"]
+            kv.append(("bank insertion BOC → last step", f"{ins[0]:.2f} → {ins[-1]:.2f}"))
         body.append('<div class="sub" style="margin-top:6px">Last cycle (' + str(last["cycle"]) + "): " +
                     " · ".join(f"{k} <b>{esc(v)}</b>" for k, v in kv) + "</div>")
         k_s = [("BOEC", "--series-1", [(x["cycle"], x["boec_keff"]) for x in rec]),
                ("EOEC", "--series-2", [(x["cycle"], x["eoec_keff"]) for x in rec])]
-        charts = [line_chart(k_s, "k-eff by cycle", ref=(r["k_target"], f"target {r['k_target']}"), fmt="{:.3f}")]
+        kref = r["rod"]["k_target"] if r.get("rod") else r["k_target"]
+        charts = [line_chart(k_s, "k-eff by cycle", ref=(kref, f"target {kref}"), fmt="{:.3f}")]
+        ins = [(x["cycle"], x["rod_insertion"][0]) for x in rec if x.get("rod_insertion")]
+        if ins:
+            charts.append(line_chart(
+                [("BOC", "--series-1", ins),
+                 ("EOC", "--series-2", [(x["cycle"], x["rod_insertion"][-1]) for x in rec if x.get("rod_insertion")])],
+                "Control bank insertion (fraction of height)", fmt="{:.2f}"))
         cr = [(x["cycle"], x["conversion_ratio"]) for x in rec if x.get("conversion_ratio") is not None]
         if cr:
             charts.append(line_chart([("CR", "--series-1", cr)], "Conversion ratio by cycle",
@@ -645,22 +1080,31 @@ def load_queue() -> dict | None:
 
 
 def queue_section(doc: dict | None) -> str:
-    """Waiting / running jobs, plus failed or cancelled ones from the last 24 h, from
-    queue/queue.json (written by jobq.py).  Finished jobs move to their mission / Other runs."""
+    """Waiting / running jobs, plus failed or cancelled ones until they are removed (or, read-only,
+    from the last 24 h), from queue/queue.json (written by jobq.py).  Finished jobs move to their
+    mission / Other runs."""
     if doc is None:
         return "<h2>Job queue</h2><p class='empty'>No queue yet (python3 jobq.py add -- …).</p>"
     paused = (ROOT / "queue" / "PAUSED").exists()
     by_id = {j["id"]: j for j in doc["jobs"]}
+    controls = CONTROL_TOKEN is not None
     recent = time.time() - 86400
     rows = [j for j in doc["jobs"] if j["state"] in ("queued", "held", "running")
-            or (j["state"] in ("failed", "cancelled") and j.get("ended_at")
-                and datetime.fromisoformat(j["ended_at"]).timestamp() > recent)]
+            or (j["state"] in ("failed", "cancelled")
+                and (controls or (j.get("ended_at")
+                                  and datetime.fromisoformat(j["ended_at"]).timestamp() > recent)))]
     look = {"running": ("running", "running"), "queued": ("pending", "queued"), "held": ("na", "held"),
             "done": ("pass", "done"), "failed": ("fail", "failed"), "cancelled": ("stopped", "cancelled")}
-    out = ["<h2>Job queue" + (" " + chip("stopped", "paused") if paused else "") + "</h2>"]
+    add = (" <a class='btn primary' href='/add'>Add job…</a>" if controls else "")
+    n_cancelled = sum(j["state"] == "cancelled" for j in doc["jobs"])
+    if controls and n_cancelled:
+        add += " " + post_button("/remove", {"id": "cancelled"}, f"Remove {n_cancelled} cancelled",
+                                 f"Remove all {n_cancelled} cancelled jobs from the queue? Logs and run "
+                                 f"directories are kept.", cls="")
+    out = ["<h2>Job queue" + (" " + chip("stopped", "paused") if paused else "") + add + "</h2>"]
     if not rows:
         return out[0] + "<p class='empty'>Queue empty.</p>"
-    out.append("<table><tr><th>#</th><th>State</th><th>Node</th><th>Name</th><th>Note</th><th>Command</th></tr>")
+    out.append("<table><tr><th>#</th><th>State</th><th>Node</th><th>Name</th><th>Note</th><th>Command</th><th></th></tr>")
     for j in rows:
         note = ""
         if j["state"] == "queued":
@@ -683,16 +1127,31 @@ def queue_section(doc: dict | None) -> str:
             note = f"exit {j.get('exit_code')}" + (f": {j['note']}" if j.get("note") else "")
         st, label = look.get(j["state"], ("na", j["state"]))
         node = j.get("node_used", j.get("node", "any"))
+        act = ""
+        if j["state"] == "running":
+            act = post_button("/cancel", {"id": j["id"]}, "Stop",
+                              f"Stop running job #{j['id']} {j['name']}? Completed cycles are kept.")
+        elif j["state"] in ("queued", "held"):
+            act = post_button("/cancel", {"id": j["id"]}, "Cancel", f"Cancel queued job #{j['id']} {j['name']}?")
+        elif j["state"] in ("failed", "cancelled"):
+            act = (post_button("/restart", {"id": j["id"]}, "Restart",
+                               f"Requeue #{j['id']} {j['name']}? A cycle run resumes from its last saved "
+                               f"cycle/step; the old entry is replaced.", cls="primary")
+                   + " " + post_button("/remove", {"id": j["id"]}, "Remove",
+                                 f"Remove #{j['id']} {j['name']} from the queue? Its log and run "
+                                 f"directory are kept."))
         out.append(f"<tr><td class='num'>{j['id']}</td><td>{chip(st, label)}</td><td>{esc(node)}</td>"
                    f"<td class='mono'>{esc(j['name'])}</td><td>{esc(note)}</td>"
-                   f"<td class='mono'>{esc(' '.join(j['argv']))}</td></tr>")
+                   f"<td class='mono'>{esc(' '.join(j['argv']))}</td><td>{act}</td></tr>")
     out.append("</table>")
     return "".join(out)
 
 
-def build_html(refresh: int | None = None) -> str:
+def build_html(refresh: int | None = None, msg: str = "", ok: bool = True) -> str:
     sysinfo = system_info()
     js = jobs()
+    if CONTROL_TOKEN is not None:
+        _attach_containers(js)
     by_dir = {j["run_dir"]: j for j in js if j["run_dir"]}
     missions = json.loads((ROOT / "missions.json").read_text())["missions"]
     run_dirs = sorted({p.parent for pat in ("*/cycle_state.json", "*/run_config.json")
@@ -700,11 +1159,15 @@ def build_html(refresh: int | None = None) -> str:
     runs = [run_info(d, by_dir.get(d.name)) for d in run_dirs]
 
     out = ['<!DOCTYPE html><html><head><meta charset="utf-8">',
-           f'<meta http-equiv="refresh" content="{refresh}">' if refresh else "",
+           f'<meta http-equiv="refresh" content="{refresh}; url=/">' if refresh else "",
            "<title>PRISM fuel-cycle status</title>", f"<style>{CSS}</style></head><body><div class='viz-root'>",
            f"<h1>PRISM fuel-cycle status</h1><div class='sub'>{esc(sysinfo['host'])} · "
            f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-           + (f" · refreshes every {refresh} s" if refresh else "") + "</div>"]
+           + (f" · refreshes every {refresh} s" if refresh else "")
+           + (f" · <a id='jupyter' href='http://localhost:{JUPYTER_PORT}/lab' target='_blank'>JupyterLab ↗</a>"
+              f"<script>document.getElementById('jupyter').hostname=location.hostname</script>"
+              if JUPYTER_PORT else "") + "</div>"
+           + (f"<div class='flash{'' if ok else ' err'}'>{esc(msg)}</div>" if msg else "")]
 
     # ---- system
     out.append("<h2>System</h2><div class='tiles'>")
@@ -727,6 +1190,9 @@ def build_html(refresh: int | None = None) -> str:
     dused = sysinfo["disk_total"] - sysinfo["disk_free"]
     out.append(f"<div class='tile'><div class='l'>Disk (project volume)</div><div class='v'>{sysinfo['disk_free']:.0f} GiB free</div>"
                f"<div class='bar'><span style='width:{100 * dused / sysinfo['disk_total']:.0f}%'></span></div></div>")
+    if sysinfo["gpus"]:
+        names = _gpu_container_names()
+        out.extend(gpu_tile(g, names) for g in sysinfo["gpus"])
     out.append(f"<div class='tile'><div class='l'>Load average 1/5/15 min</div><div class='v'>{' / '.join(sysinfo['load'])}</div></div>")
     bk = _read_json(ROOT / "logs" / "backup_status.json")   # written by backup_nas.sh
     if bk:
@@ -745,11 +1211,16 @@ def build_html(refresh: int | None = None) -> str:
 
     out.append("<h2>Running jobs</h2>")
     if js:
-        out.append("<table><tr><th>Node</th><th>Threads</th><th>Up</th><th>Command</th><th>Log</th></tr>")
+        out.append("<table><tr><th>Node</th><th>Threads</th><th>Up</th><th>Command</th><th>Log</th><th></th></tr>")
         for j in js:
+            stop = post_button("/stop", {"cid": j["cid"]}, "Stop",
+                               f"Stop {j.get('cname')} on node {j['node']}?\n\n{j['cmd']}\n\n"
+                               "Only the depletion step in progress is lost; rerun the same command to resume.") \
+                if j.get("cid") else ""
             out.append(f"<tr><td>{esc(j['node'])}</td><td class='num'>{esc(j['threads'])}</td>"
                        f"<td class='num'>{dur(time.time() - j['started'])}</td><td class='mono'>{esc(j['cmd'])}</td>"
-                       f"<td class='mono'>{esc(os.path.relpath(j['log'], ROOT) if j['log'] else '')}</td></tr>")
+                       f"<td class='mono'>{esc(os.path.relpath(j['log'], ROOT) if j['log'] else '')}</td>"
+                       f"<td>{stop}</td></tr>")
         out.append("</table>")
     else:
         out.append("<p class='empty'>No OpenMC containers running.</p>")
@@ -764,7 +1235,7 @@ def build_html(refresh: int | None = None) -> str:
     claimed = set()
     for m in missions:
         stem = Path(m["loadout"]).stem
-        mine = [r for r in runs if r["name"].startswith(stem + "__")]
+        mine = [r for r in runs if r["name"].startswith((stem + "__", stem + "_rods__"))]
         claimed.update(r["name"] for r in mine)
         my_jobs = [j for j in fin if j["id"] not in claimed
                    and ((j["out_dir"] or j["name"]).startswith(stem + "__") or stem in j["loadouts"])]
@@ -804,21 +1275,56 @@ def serve(host: str, port: int, refresh: int) -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path not in ("/", "/index.html"):
-                self.send_error(404)
-                return
-            try:
-                body = build_html(refresh).encode()
-                code = 200
-            except Exception as exc:   # noqa: BLE001 - show the error instead of a dead page
-                body = f"<pre>dashboard error: {esc(repr(exc))}</pre>".encode()
-                code = 500
+        def _send(self, code: int, body: bytes, location: str | None = None):
             self.send_response(code)
+            if location:
+                self.send_header("Location", location)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            q = parse_qs(url.query)
+            try:
+                if url.path in ("/", "/index.html"):
+                    body = build_html(refresh, msg=_field(q, "msg"), ok=_field(q, "ok") != "0")
+                elif url.path == "/add" and CONTROL_TOKEN is not None:
+                    body = add_page(_field(q, "msg"))
+                else:
+                    self.send_error(404)
+                    return
+                self._send(200, body.encode())
+            except Exception as exc:   # noqa: BLE001 - show the error instead of a dead page
+                self._send(500, f"<pre>dashboard error: {esc(repr(exc))}</pre>".encode())
+
+        def do_POST(self):
+            path = urlsplit(self.path).path
+            if CONTROL_TOKEN is None or path not in ("/stop", "/cancel", "/restart", "/remove", "/add"):
+                self.send_error(404)
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            form = parse_qs(self.rfile.read(min(n, 65536)).decode(errors="replace"))
+            if not secrets.compare_digest(_field(form, "token"), CONTROL_TOKEN):
+                ok, msg = False, "Stale or foreign form (the dashboard restarted?): reload the page and retry."
+            else:
+                try:
+                    if path == "/stop":
+                        ok, msg = stop_container(_field(form, "cid"))
+                    elif path == "/cancel":
+                        ok, msg = cancel_job(_field(form, "id"))
+                    elif path in ("/restart", "/remove"):
+                        ok, msg = queue_action(path[1:], _field(form, "id"))
+                    else:
+                        ok, msg = add_job(form)
+                except Exception as exc:   # noqa: BLE001
+                    ok, msg = False, f"{path} failed: {exc!r}"
+            print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {self.client_address[0]} POST {path}: "
+                  f"{'ok' if ok else 'FAILED'}: {msg}", flush=True)
+            back = "/add" if path == "/add" and not ok else "/"
+            self._send(303, b"", f"{back}?msg={quote(msg)}&ok={int(ok)}")
 
         def log_message(self, *a):
             pass
@@ -833,13 +1339,20 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8050)
     ap.add_argument("--refresh", type=int, default=60, help="browser auto-refresh seconds (serve mode)")
+    ap.add_argument("--read-only", action="store_true",
+                    help="serve mode: no Stop / Cancel / Add-job controls")
     ap.add_argument("--out", default="dashboard.html", help="snapshot path when not serving")
     ap.add_argument("--mem-peak-gbs", type=float,
                     help="per-socket DRAM peak for the bandwidth bar (e.g. 140.8 = 6 x DDR4-2933)")
+    ap.add_argument("--jupyter-port", type=int, default=8888,
+                    help="port of the JupyterLab server linked in the header (0 = no link)")
     opts = ap.parse_args()
-    global MEM_PEAK_GBS
+    global MEM_PEAK_GBS, JUPYTER_PORT
     MEM_PEAK_GBS = opts.mem_peak_gbs
+    JUPYTER_PORT = opts.jupyter_port
     if opts.serve:
+        global CONTROL_TOKEN
+        CONTROL_TOKEN = None if opts.read_only else secrets.token_urlsafe(24)
         serve(opts.host, opts.port, opts.refresh)
     else:
         Path(opts.out).write_text(build_html())

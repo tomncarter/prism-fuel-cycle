@@ -1,0 +1,40 @@
+# systemd user unit: JupyterLab on port 8888, in the prism-openmc image (openmc, pandas,
+# pyarrow, matplotlib), with the repo at /work and the cross sections/chain mounted as in
+# run_openmc.sh.  Runs as you (not root), so notebooks and outputs it writes are yours.
+# Install:
+#   mkdir -p ~/.config/prism-jupyter
+#   echo "JUPYTER_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')" > ~/.config/prism-jupyter/env
+#   chmod 600 ~/.config/prism-jupyter/env
+#   cp deploy/prism-jupyter.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-jupyter
+#   sudo firewall-cmd --permanent --add-port=8888/tcp && sudo firewall-cmd --reload   # if 8888 is firewalled
+# Open http://<host>:8888/lab (the dashboard header links to it) and paste the token once.
+# Not NUMA-pinned and not seen as a job (status_dashboard skips the prism-jupyter container),
+# so jobq still uses both nodes; OMP_NUM_THREADS=4 keeps notebook OpenMC runs small.
+# Jupyter settings/workspaces persist in ~/.local/share/prism-jupyter (its $HOME).
+[Unit]
+Description=PRISM JupyterLab (port 8888)
+After=docker.service network-online.target
+
+[Service]
+WorkingDirectory=%h/prism-fuel-cycle
+EnvironmentFile=%h/.config/prism-jupyter/env
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/prism-jupyter
+ExecStartPre=-/usr/bin/sg docker -c "docker rm -f prism-jupyter"
+ExecStart=/usr/bin/sg docker -c "exec docker run --rm --name prism-jupyter \
+  --user %U:%G -p 8888:8888 --shm-size=2g \
+  -v %h/prism-fuel-cycle:/work \
+  -v %h/.local/share/prism-jupyter:/home/jupyter \
+  -v /opt/data/openmc/xs:/xs:ro -v /opt/data/openmc/chain:/chain:ro \
+  -e HOME=/home/jupyter -e JUPYTER_TOKEN \
+  -e OPENMC_CROSS_SECTIONS=/xs/endfb-viii.0-hdf5/cross_sections.xml \
+  -e OPENMC_CHAIN_FILE=/chain/chain_endfb80_fast.xml \
+  -e OMP_NUM_THREADS=4 -e OPENBLAS_NUM_THREADS=4 -e MKL_NUM_THREADS=4 \
+  -w /work prism-openmc \
+  jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --ServerApp.root_dir=/work"
+ExecStop=/usr/bin/sg docker -c "docker stop -t 20 prism-jupyter"
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

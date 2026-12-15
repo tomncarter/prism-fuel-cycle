@@ -131,6 +131,11 @@ fresh fuel ◀── fabrication ◀── NFRC pyroprocessing ◀── in-vess
   vacated slot), `out_in`, `low_leakage` or `flatten` (the most reactive assemblies go to the
   coolest slots). Drivers move within their own zone, a whole 120° symmetry group at a time.
   Each refuelling is written to `cycle_NNN/shuffle.json`, and `shuffle_map.py` draws it.
+- **Rod programme** (`--rods`, or `"rod_program": true` in the loadout's `fuel_cycle` block): before
+  every depletion step the control bank is moved to hold k = 1 (`--rod-k-target`), and the reload
+  search targets its k (1.03) with the bank withdrawn. Needs pinned absorbers; the
+  `prism_<mission>_k103_rods.json` loadouts (all seven missions) have it on, with `low_leakage`
+  shuffling. Positions per step go to `cycle_NNN/rod_program.json`.
 - **Reprocessing and fabrication** (`nfrc.py`): recovers U and all TRU together, with no
   separate Pu stream, and fabricates fresh U-TRU-Zr from the recovered stock. External
   makeup uses `--external-feed reactor_grade | weapons_grade | lwr_sf_tru`.
@@ -217,7 +222,10 @@ the ECCO-33 group structure. Output goes to `runs/` and is owned by root, so del
   shows the one-time setup);
 - the running containers, with their log tails;
 - every run's progress, ETA, k / CR / discharge-burnup history and test chips (T1.1, T1.2,
-  T1.4, T2.1, T2.2, T5.1, T7.1, T7.4), grouped by mission.
+  T1.4, T2.1, T2.2, T5.1, T7.1, T7.4), grouped by mission;
+- controls: **Stop** on a running job, **Stop / Cancel** in the queue table, and **Add job…**,
+  a form that queues a `cycle_runner` run through `jobq.py add`. `--read-only` removes them.
+  Anyone who can reach the port can use them, so keep it on the LAN / Tailscale.
 
 It uses only the standard library and runs on the host, not in Docker. To run it permanently,
 install `deploy/prism-dashboard.service` as a systemd user unit (steps in the file).
@@ -240,7 +248,7 @@ jobs just wait.
 python3 jobq.py add -- python -m fuel_cycle.cycle_runner core_loadouts/prism_breakeven_k103.json \
     --pins --axial-zones 5 --profile burnup --cycles 20
 python3 jobq.py add --after 1 -- python -m fuel_cycle.burnup_map runs/<run>
-python3 jobq.py list            # also: show, log, hold, release, top, move, cancel [--kill], retry, kick, pause, resume
+python3 jobq.py list            # also: show, log, hold, release, top, move, cancel [--kill], retry, restart, remove, kick, pause, resume
 python3 jobq.py run             # scheduler; permanently: deploy/prism-jobq.service
 ```
 

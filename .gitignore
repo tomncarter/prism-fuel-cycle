@@ -46,3 +46,6 @@ article/*
 figures/*
 !figures/README.md
 queue/
+
+# gpu_bench.py cases and results
+bench/

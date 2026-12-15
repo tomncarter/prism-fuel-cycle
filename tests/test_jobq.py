@@ -152,3 +152,83 @@ def test_vm_script_renders():
     job = {"id": 7, "argv": ["python", "-m", "x", "a b.json"]}
     s = jobq.VM_SCRIPT.replace("@@ARGV@@", __import__("shlex").join(job["argv"]))
     assert "'a b.json'" in s and s.startswith("#!/bin/bash")
+
+
+def test_dashboard_run_dir_rods_suffix():
+    from status_dashboard import _cycle_run_dir
+    base = ["python", "-m", "fuel_cycle.cycle_runner", "core_loadouts/prism_unf_recycle_k103_rods.json",
+            "--profile", "cycle"]
+    assert _cycle_run_dir(base) == "prism_unf_recycle_k103_rods__cycles__sh-low_leakage__rods__cycle"
+    assert _cycle_run_dir(base + ["--no-rods"]) == "prism_unf_recycle_k103_rods__cycles__sh-low_leakage__cycle"
+    plain = ["python", "-m", "fuel_cycle.cycle_runner", "core_loadouts/prism_unf_recycle_k103.json", "--rods"]
+    assert _cycle_run_dir(plain) == "prism_unf_recycle_k103__cycles__rods"
+
+
+def test_dashboard_add_form_rejects_bad_fields(monkeypatch):
+    import status_dashboard as d
+    called = []
+    monkeypatch.setattr(d, "_jobq", lambda *a: called.append(a))
+    lo = "prism_unf_recycle_k103_rods.json"
+    for form in ({"loadout": ["../etc/passwd"], "profile": ["cycle"]},
+                 {"loadout": [lo], "profile": ["cycle; rm"]},
+                 {"loadout": [lo], "profile": ["cycle"], "k_target": ["7"]},
+                 {"loadout": [lo], "profile": ["cycle"], "name": ["x y"]},
+                 {"loadout": [lo], "profile": ["cycle"], "after": ["1;2"]}):
+        ok, _ = d.add_job(form)
+        assert not ok
+    assert called == []
+
+
+def test_dashboard_add_form_builds_command(monkeypatch):
+    import subprocess
+    import status_dashboard as d
+    seen = []
+    monkeypatch.setattr(d, "_jobq", lambda *a: seen.append(a) or subprocess.CompletedProcess(a, 0, "#9 x queued", ""))
+    ok, _ = d.add_job({"loadout": ["prism_breeder_k103_rods.json"], "profile": ["cycle"], "cycles": ["5"],
+                       "rods": ["on"], "node": ["1"], "hold": ["1"]})
+    assert ok
+    args = seen[0]
+    sep = args.index("--")
+    assert args[:sep] == ("add", "--node", "1", "--target", "local", "--hold")
+    assert args[sep + 1:] == ("python", "-m", "fuel_cycle.cycle_runner", "core_loadouts/prism_breeder_k103_rods.json",
+                              "--profile", "cycle", "--cycles", "5", "--rods")
+
+
+def test_remove_and_restart(capsys):
+    a = add(*CR, "core_loadouts/x0.json")
+    b = add(*CR, "core_loadouts/x1.json", after=str(a))
+    c = add(*CR, "core_loadouts/x2.json")
+    jobq.cmd_cancel(argparse.Namespace(id=a, kill=False))
+    jobq.cmd_cancel(argparse.Namespace(id=c, kill=False))
+    # a waiting job (#b) still depends on #a, so only #c goes; running/queued jobs are refused
+    with pytest.raises(SystemExit):
+        jobq.cmd_remove(argparse.Namespace(ids=[b], cancelled=False, failed=False, done=False))
+    jobq.cmd_remove(argparse.Namespace(ids=[], cancelled=True, failed=False, done=False))
+    assert set(states()) == {a, b}
+    # restart: new job replaces #a, and #b now waits on the new one
+    jobq.cmd_retry(argparse.Namespace(id=a, replace=True))
+    doc = jobq.load()
+    new = doc["jobs"][-1]
+    assert a not in states() and new["state"] == "queued" and new["retry_of"] == a
+    assert jobq.find(doc, b)["after"] == [new["id"]]
+    be = FakeBackend()
+    jobq.tick(be, log=lambda s: None)
+    assert states()[new["id"]][0] == "running" and states()[b][0] == "queued"
+    # plain retry keeps the old entry
+    jobq.cmd_cancel(argparse.Namespace(id=b, kill=False))
+    jobq.cmd_retry(argparse.Namespace(id=b))
+    assert states()[b][0] == "cancelled"
+
+
+def test_dashboard_queue_buttons(monkeypatch):
+    import status_dashboard as sd
+    monkeypatch.setattr(sd, "CONTROL_TOKEN", "t")
+    a = add(*CR, "core_loadouts/x0.json")
+    jobq.cmd_cancel(argparse.Namespace(id=a, kill=False))
+    doc = jobq.load()
+    doc["jobs"][0]["ended_at"] = "2020-01-01T00:00:00+00:00"     # older than 24 h: still listed
+    html = sd.queue_section(doc)
+    assert 'action="/restart"' in html and 'action="/remove"' in html and "Remove 1 cancelled" in html
+    monkeypatch.setattr(sd, "CONTROL_TOKEN", None)
+    assert "Queue empty" in sd.queue_section(doc)
+    assert sd.queue_action("restart", "abc")[0] is False

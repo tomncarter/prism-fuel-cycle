@@ -1,0 +1,61 @@
+# GPU OpenMC for NVIDIA cards: ExaSMR's OpenMP-target-offload fork, built with clang 19.
+# The fork is OpenMC 0.13.0-dev, so it only runs transport on XML that our 0.15.3 Python writes
+# (in the prism-openmc image); openmc.lib / openmc.deplete from 0.15 cannot drive it.
+# Build on the GPU host (no GPU needed to compile; GPU_ARCH picks the target, sm_86 = RTX 30xx):
+#   docker build -t prism-openmc-gpu:nvidia - < Dockerfile.gpu-nvidia
+# Run (XML in $PWD; 0.13 needs <space type="fission"> instead of <constraints>, and
+# <event_based>true</event_based> for the GPU path):
+#   docker run --rm --gpus all -v $PWD:/work -v /opt/data/openmc/xs:/xs:ro \
+#     -e OPENMC_CROSS_SECTIONS=/xs/endfb-viii.0-hdf5/cross_sections.xml prism-openmc-gpu:nvidia openmc
+#
+# Tested 2026-12-14 on an RTX 3090 (driver 620.85), Tier-1 prism_breakeven_k103, 1M particles:
+# k within 20 pcm of CPU 0.15.3, cell tallies within 0.1%, 1.4-1.5x one 44-thread NUMA node.
+# Fork limits found: only track-length tallies (collision/analog abort); surface tallies and
+# the cell x mesh power_axial tally come back ALL ZERO without any error (and the mesh one is ~20x
+# slower) -- strip them before running.
+#
+# Why clang 19 and not NVHPC: NVHPC 26.11 compiles the fork (after patches) but every run,
+# including the fork's own pincell example, aborts in the surface-crossing kernel.
+# Why CUDA 12.6: clang 19 does not know CUDA 13.
+FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
+
+ARG OPENMC_REPO=https://github.com/exasmr/openmc.git
+ARG OPENMC_REF=022ae9dc0
+ARG GPU_ARCH=sm_86
+ARG JOBS=16
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        wget gnupg lsb-release software-properties-common ca-certificates \
+        git cmake make libhdf5-dev libpng-dev python3-h5py python3-numpy \
+    && wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh && bash /tmp/llvm.sh 19 \
+    && apt-get install -y --no-install-recommends libomp-19-dev \
+    && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
+ENV PATH=/usr/lib/llvm-19/bin:$PATH
+
+# Patches:
+#  - thrust sort hard-codes sm_70/80 and C++14: build it for GPU_ARCH only, as C++17
+#  - neighbor_list.cpp calls printf without <cstdio> (only matters with device_printf=on)
+RUN git clone ${OPENMC_REPO} /opt/openmc-src \
+    && cd /opt/openmc-src && git checkout ${OPENMC_REF} \
+    && git submodule update --init --recursive \
+    && sed -i -e "s/CUDA_ARCHITECTURES \"70;80\"/CUDA_ARCHITECTURES \"${GPU_ARCH#sm_}\"/" \
+              -e "s/CXX_STANDARD 14/CXX_STANDARD 17/" cuda_thrust_sort/CMakeLists.txt \
+    && sed -i "0,/^#include/s//#include <cstdio>\n#include/" src/neighbor_list.cpp
+
+# Flags follow the fork's llvm presets; -fno-relaxed-template-template-args is needed for its
+# vendored xtensor with clang >= 19 (fork commit 62bb754, later dropped from the presets).
+WORKDIR /opt/openmc-src
+RUN cmake -S . -B build \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_CXX_FLAGS="-fopenmp -fopenmp-cuda-mode -fno-relaxed-template-template-args --offload-arch=${GPU_ARCH} --libomptarget-nvptx-bc-path=/usr/lib/llvm-19/lib -Dgsl_CONFIG_CONTRACT_CHECKING_OFF -Wno-tautological-constant-compare -Wno-openmp-mapping" \
+        -DCMAKE_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_MODE=BATCH -DCMAKE_UNITY_BUILD_BATCH_SIZE=1000 \
+        -DCMAKE_CUDA_ARCHITECTURES=${GPU_ARCH#sm_} \
+        -Doptimize=on -Ddevice_printf=on -Dcuda_thrust_sort=on \
+        -DCMAKE_INSTALL_PREFIX=/opt/openmc \
+    && cmake --build build -j${JOBS} \
+    && mkdir -p /opt/openmc && cp -r build/bin build/lib /opt/openmc/
+
+ENV PATH=/opt/openmc/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/openmc/lib:/usr/lib/llvm-19/lib
+WORKDIR /work

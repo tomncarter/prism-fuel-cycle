@@ -1,0 +1,76 @@
+# GPU OpenMC for Intel GPUs (Arc Pro B60 / Battlemage G21): ExaSMR's OpenMP-target-offload fork,
+# built with icpx (oneAPI).  Same fork and limits as Dockerfile.gpu-nvidia: OpenMC 0.13.0-dev,
+# transport only, on XML converted by gpu_bench.py prep (v013).
+#   docker build -t prism-openmc-gpu:intel -f Dockerfile.gpu-intel .
+# Run (one card; renderD128 = 79:00.0 on NUMA 0, renderD129 = a8:00.0 on NUMA 1):
+#   docker run --rm --device /dev/dri/renderD128 -v $PWD:/work -v /opt/data/openmc/xs:/xs:ro \
+#     -e OPENMC_CROSS_SECTIONS=/xs/endfb-viii.0-hdf5/cross_sections.xml prism-openmc-gpu:intel openmc
+# Needs Resizable BAR on the host (32 GiB BAR2); without it the Level Zero runtime drops the cards.
+#
+# GPU_DEVICE: ocloc device for ahead-of-time (spir64_gen) compilation; "" = JIT (spir64), which
+# recompiles the kernels on every start.  Flags follow the fork's spirv/spirv_aot presets, minus mpicxx.
+FROM intel/oneapi-basekit:latest
+
+ARG OPENMC_REPO=https://github.com/exasmr/openmc.git
+ARG OPENMC_REF=022ae9dc0
+ARG GPU_DEVICE=bmg-g21
+# extra ocloc options for AOT; large GRF (256 registers, half the threads) is +6% on the B60 (2026-12-14)
+ARG GPU_BACKEND_OPTS="-options -ze-opt-large-register-file"
+ARG JOBS=16
+# IGC flags for the device compile (ocloc runs at link time).  SIMD16: the collision kernel otherwise
+# builds SIMD32 and spills 10.8 KB; forcing 16 is +19% inactive / +10% active on the B60 (2026-12-14)
+ARG IGC_FLAGS="IGC_ForceOCLSIMDWidth=16"
+# MPI=1 builds with Intel MPI (mpiicx/mpiicpx; the fork enables MPI when the compiler is an mpi* wrapper)
+# for one rank per GPU:  mpiexec -n 2 openmc-gpu-rank   (see the wrapper below)
+ARG MPI=0
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libhdf5-dev libpng-dev python3-h5py python3-numpy \
+    && rm -rf /var/lib/apt/lists/*
+
+#  - neighbor_list.cpp calls printf without <cstdio> (only matters with device_printf=on)
+RUN git clone ${OPENMC_REPO} /opt/openmc-src \
+    && cd /opt/openmc-src && git checkout ${OPENMC_REF} \
+    && git submodule update --init --recursive \
+    && sed -i "0,/^#include/s//#include <cstdio>\n#include/" src/neighbor_list.cpp
+
+# SharedArray::allocate_on_device takes the device pointer for the on-device sort with
+# `use_device_ptr(data_)` on a class member; icpx 2025.3 returns NULL for that, so every oneDPL sort
+# of a queue > minimum_sort_items (20000) worked on address 0, the GPU page-faulted and the device was
+# lost (2026-12-14; 20k-particle runs never sort, so they passed).  Use the fork's own commented-out
+# OpenMP 5.1 alternative, omp_get_mapped_ptr.  perl -0 matches across lines; grep fails the build if
+# the patch didn't apply.
+RUN cd /opt/openmc-src \
+    && perl -0pi -e 's/#pragma omp target data use_device_ptr\(data_\)\s*\{\s*device_data_ = data_;\s*\}/device_data_ = static_cast<T*>(omp_get_mapped_ptr(data_, omp_get_default_device()));/' include/openmc/shared_array.h \
+    && grep -q '^ *device_data_ = static_cast<T\*>(omp_get_mapped_ptr' include/openmc/shared_array.h \
+    && sed -i "0,/^#include/s//#include <omp.h>\n#include/" include/openmc/shared_array.h
+
+WORKDIR /opt/openmc-src
+RUN if [ -n "${GPU_DEVICE}" ]; then \
+        TGT="-fopenmp-targets=spir64_gen -mllvm -indvars-widen-indvars=false -Xopenmp-target-backend \"-device ${GPU_DEVICE} ${GPU_BACKEND_OPTS}\""; \
+    else \
+        TGT="-fopenmp-targets=spir64 -mllvm -vpo-paropt-atomic-free-reduction=false"; \
+    fi \
+    && if [ "${MPI}" = 1 ]; then CC=mpiicx; CXX=mpiicpx; else CC=icx; CXX=icpx; fi \
+    && cmake -S . -B build \
+        -DCMAKE_C_COMPILER=${CC} -DCMAKE_CXX_COMPILER=${CXX} \
+        -DCMAKE_CXX_FLAGS="-fiopenmp ${TGT} -Dgsl_CONFIG_CONTRACT_CHECKING_OFF -Wno-tautological-constant-compare -Wno-openmp-mapping" \
+        -DCMAKE_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_MODE=BATCH -DCMAKE_UNITY_BUILD_BATCH_SIZE=1000 \
+        -Doptimize=on -Ddevice_printf=on -Dsycl_sort=on \
+        -DCMAKE_INSTALL_PREFIX=/opt/openmc \
+    && env ${IGC_FLAGS} cmake --build build -j${JOBS} 2>&1 | tee /opt/build.log | tail -40 \
+    && test -x build/bin/openmc \
+    && mkdir -p /opt/openmc && cp -r build/bin build/lib /opt/openmc/
+
+# The fork never picks a device per rank (every rank would use device 0): give each MPI rank one card.
+# Intel MPI sets MPI_LOCALRANKID; ZE_AFFINITY_MASK=<n> hides every other card from Level Zero.
+RUN printf '%s\n' '#!/bin/sh' \
+      'r=${MPI_LOCALRANKID:-${OMPI_COMM_WORLD_LOCAL_RANK:-0}}' \
+      'export ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK:-$r}' \
+      'exec openmc "$@"' > /opt/openmc/bin/openmc-gpu-rank \
+    && chmod +x /opt/openmc/bin/openmc-gpu-rank
+
+ENV PATH=/opt/openmc/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/openmc/lib:$LD_LIBRARY_PATH
+WORKDIR /work

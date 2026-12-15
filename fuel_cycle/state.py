@@ -67,6 +67,10 @@ class CycleRecord:
     reload_tru_frac: Dict[str, float] = field(default_factory=dict)  # driver type -> TRU/HM atom frac
     predicted_boec_keff: Optional[float] = None  # reload search's k for the next cycle (search model)
     search_model: str = "same"                   # "smeared": predicted k is from the smeared copy
+    # Rod programme (CycleRunnerConfig.rod_program): bank insertion at each depletion step's
+    # start, and the search model's k at the BOC position (pin/smeared bias with rods in)
+    rod_insertion: List[float] = field(default_factory=list)
+    boec_search_keff: Optional[float] = None
 
 
 @dataclass

@@ -1,6 +1,6 @@
 {
   "name": "prism_breakeven_rods",
-  "description": "Copy of prism_breakeven_k103 with pinned, movable control and ultimate-shutdown absorbers (assumed designs), all withdrawn. PRISM Breakeven: CR 1.06, 23-month cycle, driver TRU 21.1 wt% (15.8% fissile Pu), Table II. Internal-blanket placement (rings 1, 2, 4) is a project choice: Table III gives 42 internal blankets but no map. Radial blanket = ring 8 minus corners (42). Single driver TRU content; inner/outer split only names zones. DU blankets (project baseline). Absorbers withdrawn. Pin designs (ANL-AFCI-202): drivers anl_sprism_driver, blankets anl_blanket.",
+  "description": "Copy of prism_breakeven_k103 with pinned, movable control and ultimate-shutdown absorbers (assumed designs). The rod programme moves the 9-assembly control bank each depletion step to hold k = 1; reload searches target k = 1.03 with the bank out. Low-leakage shuffling. PRISM Breakeven: CR 1.06, 23-month cycle, driver TRU 21.1 wt% (15.8% fissile Pu), Table II. Internal-blanket placement (rings 1, 2, 4) is a project choice: Table III gives 42 internal blankets but no map. Radial blanket = ring 8 minus corners (42). Single driver TRU content; inner/outer split only names zones. DU blankets (project baseline). Pin designs (ANL-AFCI-202): drivers anl_sprism_driver, blankets anl_blanket.",
   "source": "Triplett, Loewen & Dooies, Nucl. Technol. 178 (2012) 186, Tables II-III; rod/GEM/source/notch positions from Fig. 8",
   "cycle_length_days": 700,
   "active_height_cm": 106.7,
@@ -174,13 +174,13 @@
       "universe": "u_control",
       "absorber": "control_37",
       "insertion": 0.0,
-      "comment": "Assumed pinned B4C design (geometry/absorbers.py); insertion = fraction of active height covered, 0 = withdrawn"
+      "comment": "Assumed pinned B4C design (geometry/absorbers.py); insertion = fraction of active height covered, 0 = withdrawn. Moved by the rod programme (fuel_cycle.rod_program)."
     },
     "ultimate_shutdown": {
       "universe": "u_ultimate_shutdown",
       "absorber": "shutdown_19",
       "insertion": 0.0,
-      "comment": "Assumed pinned B4C design (geometry/absorbers.py); 0 = withdrawn"
+      "comment": "Assumed pinned B4C design (geometry/absorbers.py); 0 = withdrawn, not moved by the rod programme"
     },
     "source": {
       "universe": "u_source"
@@ -208,5 +208,17 @@
     "converged": true,
     "profile": "quick",
     "searched_at": "2026-11-15T18:10:14+00:00"
+  },
+  "fuel_cycle": {
+    "reload_mode": "tru",
+    "external_feed": "reactor_grade",
+    "k_target": 1.03,
+    "k_max": 1.04,
+    "rod_program": true,
+    "rod_bank": [
+      "control"
+    ],
+    "rod_k_target": 1.0,
+    "shuffle": "low_leakage"
   }
 }

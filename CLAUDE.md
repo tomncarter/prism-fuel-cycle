@@ -69,6 +69,18 @@ as void. Loadouts using `u_control`/`u_control_withdrawn` keep the old solid-B4C
 ```bash
 ./run_openmc.sh python -m fuel_cycle.rod_worth core_loadouts/prism_breakeven_k103_rods.json [--types control] [--insertions 0,0.5,1] [--bank]
 ```
+Rod programme (`--rods`, or `fuel_cycle.rod_program` in the loadout; run dir gets `__rods`): the cycle
+depletes one step at a time and, before each step, searches the control bank (`rod_bank`, default
+`["control"]`; USS stays at its loadout insertion) to hold `rod_k_target` (default 1.0) on the search
+model at `search_profile`. Each continued step does a fresh BOS transport at the new position
+(`_FreshRestartCECM`). The reload search then targets `k_target` **with the bank out**, so 1.03 = excess
+the bank holds. Writes `cycle_NNN/rod_program.json`; records `rod_insertion` (per step) and
+`boec_search_keff` (BOC search k at the chosen position, which the pin/smeared bias uses with rods in).
+B4C is not depleted. Needs pinned absorbers: `prism_<mission>_k103_rods.json` (all seven missions)
+(rod programme + `low_leakage` shuffle on). Depletable fuel materials get fixed ids
+(`_pin_material_ids`: reuse the cycle's `materials.xml`, else 1 000 000 + sorted name index) so a resumed
+cycle matches `depletion_results.h5` (before 2026-12-08, resuming a cycle that wasn't a process's first
+failed with `KeyError` in `transfer_volumes`, e.g. jobq #11).
 
 Missions (`missions.json`): UNF recycle, breakeven, breeder, weapons-Pu, reactor-Pu disposition
 (`prism_reactor_pu*`: UNF-recycle burner core fed RG-Pu), HALEU once-through (`prism_haleu_once_k103`)
@@ -96,16 +108,31 @@ Searches in pin-level runs (`--search-model smeared`, default) run on a smeared 
 (`fuel_cycle/smeared.py`: slug + bond Na + HT9 clad + wire/coolant mixed by area, atoms conserved), with
 the pin-vs-smeared k bias (BOEC pin k − previous search prediction, mean of last 3) taken off the target.
 Measured at BOC on 2026-12-04: pin model +150 pcm (UNF) / +250 pcm (breeder) above smeared, ±100 pcm.
-`CycleRunner._transport_keff(..., rods=...)` is the entry point for the rod-position search too.
+The rod programme's searches use the same smeared model (`CycleRunner._rod_search`).
 
 Status dashboard (host Python, stdlib only — NOT through `run_openmc.sh`; it reads docker/`/proc`):
 ```bash
 nohup python3 status_dashboard.py --serve --host 0.0.0.0 > logs/status_dashboard.log 2>&1 &   # :8050
 # permanent: deploy/prism-dashboard.service (systemd user unit; install steps in the file)
+# --read-only drops the controls below
 ```
-Shows NUMA load, running containers + log tails, and every run's progress/ETA, k/CR/burnup history
+Shows NUMA load, a tile per Intel GPU (xe sysfs/hwmon + DRM fdinfo: busy %, MHz, W vs cap, temps, fan,
+throttle reasons, VRAM and the container using it), running containers + log tails, and every run's progress/ETA, k/CR/burnup history
 and T-test chips (T1.1, T1.2, T1.4, T2.1, T2.2, T5.1, T7.1, T7.4). Burnup tests read
-`runs/<run>/burnup/burnup_summary.json` (written by `burnup_map.write_tables`).
+`runs/<run>/burnup/burnup_summary.json` (written by `burnup_map.write_tables`). Rod-programme runs: T1.1
+checks BOEC k against the rod target, plus a bank-insertion chart. Controls (serve mode): **Stop** on
+running containers (`docker stop -t 30`; `jobq-<id>` containers go through `jobq.py cancel --kill`),
+Stop/Cancel in the queue table, Restart/Remove on stopped or failed jobs
+(`jobq.py restart`/`remove`; these stay listed until removed) plus **Remove N cancelled**, and **Add job…** (`/add`: a form that builds a `fuel_cycle.cycle_runner`
+command from validated fields only and calls `jobq.py add`). POSTs need the per-start token embedded in
+the page (anti-CSRF); docker/jobq calls go through `sg docker` when the process lacks the group.
+POST actions are logged to the dashboard's stdout.
+
+JupyterLab (always on, port 8888): `deploy/prism-jupyter.service` runs `jupyter lab` in the
+`prism-openmc` image as you (repo at `/work`, XS/chain mounted, 4 threads, not NUMA-pinned). Token in
+`~/.config/prism-jupyter/env`; install steps in the unit file. The dashboard header links to it
+(`--jupyter-port 0` drops the link) and `jobs()`/`containers()` skip the `prism-jupyter` container, so
+jobq never counts it as a job.
 
 Job queue (host Python, stdlib only): starts queued `run_openmc.sh` jobs on free NUMA nodes. A node is
 busy while any `prism-openmc` container is pinned to it (hand-started runs count). Queue jobs run as
@@ -115,6 +142,8 @@ container `jobq-<id>` (`DOCKER_NAME` in `run_openmc.sh`), detached, with logs in
 ```bash
 python3 jobq.py add [--node 0|1] [--after ID] [--hold] [--top] -- python -m fuel_cycle.cycle_runner ...
 python3 jobq.py list | log ID | cancel ID [--kill] | retry ID | pause | resume
+python3 jobq.py restart ID               # requeue a stopped/failed job (cycle runs resume) and drop the old entry
+python3 jobq.py remove ID... | --cancelled [--failed] [--done]   # delete entries; logs and runs/ kept
 python3 jobq.py run                      # scheduler; permanent: deploy/prism-jobq.service (KillMode=process)
 ```
 
@@ -139,6 +168,13 @@ Rebuild the Docker image after Dockerfile changes:
 ```bash
 docker build -t prism-openmc .
 ```
+Docker/containerd storage lives on `/home/container-storage` (moved off the 70 GB root volume on
+2026-12-14 with `deploy/move_docker_storage.sh`; `data-root` in `/etc/docker/daemon.json`, `root` in
+`/etc/containerd/config.toml`, SELinux labels via `semanage fcontext -e`).
+
+GPU images (ExaSMR 0.13 fork, transport only; `gpu_bench.py` targets `3090`, `b60-0`, `b60-1`):
+`Dockerfile.gpu-nvidia` (RTX 3090 box) and `Dockerfile.gpu-intel` (the two Arc Pro B60s in this host, one
+per NUMA node; need the 32 GiB Resizable BAR from the patched UEFI).
 
 `./run_openmc.sh` pins each container to one NUMA node (24 cores / 48 threads):
 `NUMA_NODE=0|1` picks the node (default 0). Since 2026-12-04 it leaves `RESERVE_CORES` (default 2)

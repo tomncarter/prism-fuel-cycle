@@ -13,6 +13,8 @@ Host Python, stdlib only (like status_dashboard.py) - NOT through run_openmc.sh.
     python3 jobq.py hold ID | release ID keep a job in the queue without starting it
     python3 jobq.py top ID | move ID --before ID2
     python3 jobq.py retry ID             requeue a failed / cancelled job (new ID)
+    python3 jobq.py restart ID           same, and drop the old entry (cycle runs resume from saved state)
+    python3 jobq.py remove ID... | --cancelled [--failed] [--done]   delete finished entries (logs/runs kept)
     python3 jobq.py kick ID              move a queued job to the cloud (target=cloud)
     python3 jobq.py pause | resume       stop / restart launching (running jobs carry on)
     python3 jobq.py run [--nodes 0,1] [--no-cloud] [--interval 30] [--once]    the scheduler loop
@@ -597,13 +599,58 @@ def cmd_retry(a):
         old = find(doc, a.id)
         if old["state"] not in ("failed", "cancelled", "done"):
             sys.exit(f"#{a.id} is {old['state']}")
+        gone = []
         keep = ("name", "argv", "node", "after", "threads", "reserve_cores", "target", "machine", "max_hours",
                 "run_dir")
         job = {k: old.get(k) for k in keep} | dict(id=doc["next_id"], state="queued", added_at=now(),
                                                     retry_of=old["id"])
         doc["next_id"] += 1
         doc["jobs"].append(job)
-    print(f"#{job['id']} {job['name']} queued (retry of #{a.id})")
+        if getattr(a, "replace", False):     # restart: the new job takes the old one's place
+            for j in doc["jobs"]:              # ... including in waiting jobs' dependencies
+                if j["state"] in ("queued", "held") and old["id"] in j.get("after", []):
+                    j["after"] = [job["id"] if d == old["id"] else d for d in j["after"]]
+            gone, _ = remove_jobs(doc, [old["id"]])
+    print(f"#{job['id']} {job['name']} queued (retry of #{a.id}"
+          + (", old entry removed" if getattr(a, "replace", False) and gone else "") + ")")
+
+
+REMOVABLE = ("cancelled", "failed", "done")
+
+
+def remove_jobs(doc: dict, ids: list[int]) -> tuple[list[int], list[str]]:
+    """Delete finished/cancelled jobs from the queue.  A job that a waiting job still lists in
+    `after` is kept (the dependency check needs it); its log and run dir are never touched."""
+    waiting = {d for j in doc["jobs"] if j["state"] in ("queued", "held") for d in j.get("after", [])}
+    gone, why = [], []
+    for jid in ids:
+        j = next((x for x in doc["jobs"] if x["id"] == jid), None)
+        if j is None:
+            why.append(f"#{jid}: no such job")
+        elif j["state"] not in REMOVABLE:
+            why.append(f"#{jid} is {j['state']} (cancel it first)")
+        elif jid in waiting:
+            why.append(f"#{jid}: a waiting job depends on it")
+        else:
+            doc["jobs"].remove(j)
+            gone.append(jid)
+    return gone, why
+
+
+def cmd_remove(a):
+    with locked() as doc:
+        states = (("cancelled",) if a.cancelled else ()) + (("failed",) if a.failed else ()) \
+            + (("done",) if a.done else ())
+        ids = list(a.ids) + [j["id"] for j in doc["jobs"] if j["state"] in states and j["id"] not in a.ids]
+        if not ids:
+            sys.exit("nothing to remove: give job IDs or --cancelled / --failed / --done")
+        gone, why = remove_jobs(doc, ids)
+    if gone:
+        print("removed " + ", ".join(f"#{i}" for i in gone))
+    for w in why:
+        print(w, file=sys.stderr)
+    if why and not gone:
+        sys.exit(1)
 
 
 def cmd_kick(a):
@@ -638,6 +685,16 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("id", type=int)
         p.set_defaults(fn=fn)
+    p = sub.add_parser("restart", help="requeue a stopped/failed job (cycle runs resume from their "
+                                       "saved state) and drop the old entry")
+    p.add_argument("id", type=int)
+    p.set_defaults(fn=cmd_retry, replace=True)
+    p = sub.add_parser("remove", help="delete cancelled/failed/done jobs from the queue (logs and runs kept)")
+    p.add_argument("ids", type=int, nargs="*")
+    p.add_argument("--cancelled", action="store_true", help="every cancelled job")
+    p.add_argument("--failed", action="store_true", help="every failed job")
+    p.add_argument("--done", action="store_true", help="every done job")
+    p.set_defaults(fn=cmd_remove)
     p = sub.add_parser("log")
     p.add_argument("id", type=int)
     p.add_argument("-n", type=int, default=40)

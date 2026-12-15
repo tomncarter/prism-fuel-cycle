@@ -41,6 +41,9 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fuel_cycle.gpu_xml import ConversionError, filter_tallies, settings_to_v013  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent
 BENCH = ROOT / "bench"
 CASES_DIR = BENCH / "cases"
@@ -103,36 +106,7 @@ def _source_dir(case: str) -> Path:
 
 
 def _filter_tallies(tallies: ET.Element, mode: str, present: set[str] | None = None) -> list[str]:
-    """Drop tallies the GPU fork can't score (mode cell) or all of them (none); return kept names.
-
-    present: nuclides in materials.xml.  The 0.13 fork stops with "Could not find the nuclide ... in
-    any material" where 0.15 just scores zero, so absent nuclides are dropped from <nuclides> (a tally
-    left with none is dropped); the totals are unchanged.
-    """
-    if present is not None:
-        for t in list(tallies.findall("tally")):
-            nel = t.find("nuclides")
-            if nel is None:
-                continue
-            names = (nel.text or "").split()
-            keep = [n for n in names if n == "total" or n in present]
-            if not keep:
-                tallies.remove(t)
-            elif keep != names:
-                nel.text = " ".join(keep)
-    ftype = {f.get("id"): f.get("type") for f in tallies.findall("filter")}
-    kept = []
-    for t in list(tallies.findall("tally")):
-        types = [ftype.get(i) for i in (t.findtext("filters") or "").split()]
-        est = (t.findtext("estimator") or "tracklength").strip()
-        ok = (mode == "cell" and est == "tracklength"
-              and not any(x in ("surface", "mesh", "meshsurface") for x in types))
-        if ok:
-            kept.append(t.get("name") or t.get("id"))
-        else:
-            tallies.remove(t)
-    return kept
-
+    return filter_tallies(tallies, mode, present)
 
 def _set(parent: ET.Element, tag: str, value) -> None:
     el = parent.find(tag)
@@ -153,19 +127,10 @@ def _settings(src: Path, particles: int, batches: int, inactive: int, v013: bool
         s.remove(sp)
     ET.SubElement(ET.SubElement(s, "state_point"), "batches").text = str(batches)
     if v013:
-        for src_el in s.findall("source"):
-            cons = src_el.find("constraints")
-            if cons is not None:
-                other = [c.tag for c in cons if c.tag != "fissionable"]
-                if other:
-                    raise SystemExit(f"source constraints {other} have no OpenMC 0.13 equivalent")
-                if (cons.findtext("fissionable") or "").strip().lower() == "true":
-                    space = src_el.find("space")
-                    if space is None or space.get("type") != "box":
-                        raise SystemExit("fissionable constraint without a box source")
-                    space.set("type", "fission")
-                src_el.remove(cons)
-        _set(s, "event_based", "true")
+        try:
+            settings_to_v013(s)
+        except ConversionError as e:
+            raise SystemExit(str(e))
     return tree
 
 

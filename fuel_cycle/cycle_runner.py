@@ -41,6 +41,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -91,6 +92,20 @@ RELOAD_MODES = ("tru", "haleu_once_through", "haleu_to_tru")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+
+def warm_settings(prof: dict, source: Optional[Path], warm_inactive: int) -> dict:
+    """
+    Settings overrides for a search transport at run profile `prof`.  With `source` (a
+    fission-source file from the same core), start from it with warm_inactive inactive
+    batches, keeping the profile's number of active batches.
+    """
+    out = {"particles": prof["particles"], "batches": prof["batches"], "inactive": prof["inactive"]}
+    if source is not None:
+        inactive = min(warm_inactive, prof["inactive"])
+        out.update(inactive=inactive, batches=prof["batches"] - prof["inactive"] + inactive,
+                   source=openmc.FileSource(str(source)))
+    return out
+
 
 @dataclass
 class CycleRunnerConfig:
@@ -148,6 +163,29 @@ class CycleRunnerConfig:
     rod_tol_pcm: float = 100.0
     rod_slope: float = 0.05               # first-guess dk per unit withdrawal (bank worth)
     rod_max_iter: int = 6
+
+    # Warm-started searches: each search transport writes its final fission source, and the
+    # next one on the same core (same assemblies in the same slots: rod searches within a
+    # cycle, reload-search trials after the first) starts from it with warm_inactive inactive
+    # batches instead of the profile's, keeping the profile's active batches.
+    search_warm_start: bool = True
+    warm_inactive: int = 5
+
+    # Where search transports run: "cpu" (this container, search_profile) or "gpu" (the host's
+    # GPU worker gpuq.py on the Intel B60s, gpu_search_profile, OpenMC 0.13 fork).  A GPU
+    # transport that can't run (no worker, failure, timeout) falls back to the CPU.
+    search_backend: str = "cpu"
+    gpu_search_profile: str = "gpu_search"
+    gpu_timeout_s: float = 4 * 3600
+
+    # Depletion reaction rates: "direct" (tallied per nuclide/reaction, OpenMC default) or "flux"
+    # (multigroup flux per material in flux_groups, collapsed with the pointwise XS on the CPU;
+    # flux_direct_nuclides are still tallied directly).  Flux mode is the route to running
+    # depletion transports on the GPU fork, which can't afford per-nuclide tallies.
+    reaction_rate_mode: str = "direct"
+    flux_groups: str = "ECCO-1968"
+    flux_direct_nuclides: tuple = ()
+    flux_direct_reactions: tuple = ("fission", "(n,gamma)")
 
     # Convergence (T7.1 / T7.3)
     equilibrium_window: int = 3            # cycles to check for stability
@@ -362,6 +400,9 @@ class CycleRunner:
         self._base_mats_dict: dict = {}
         self._asm_vol: dict = {}         # assembly type -> fuel volume per assembly (cm3)
         self._pin_lattices: Optional[dict] = None   # assembly type -> PinLattice (pin-level)
+        self._warm_key: Optional[tuple] = None   # core of run_dir/search_source.h5 (warm starts)
+        self._last_search_warm = False
+        self._last_search_backend = "cpu"
         self._ref_mats: dict = {}        # assembly type -> zone-default material (volume set)
         self._eoc_cache: dict = {}       # cycle -> {material name: EOC openmc.Material}
         self._driver_types: frozenset = frozenset()
@@ -443,6 +484,14 @@ class CycleRunner:
             "timesteps_days": cfg.timesteps,
             "profile": cfg.profile,
             "search_profile": cfg.search_profile,
+            "search_warm_start": cfg.search_warm_start,
+            "warm_inactive": cfg.warm_inactive,
+            "search_backend": cfg.search_backend,
+            "gpu_search_profile": cfg.gpu_search_profile,
+            "reaction_rate_mode": cfg.reaction_rate_mode,
+            "flux_groups": cfg.flux_groups if cfg.reaction_rate_mode == "flux" else None,
+            "flux_direct_nuclides": list(cfg.flux_direct_nuclides),
+            "flux_direct_reactions": list(cfg.flux_direct_reactions) if cfg.flux_direct_nuclides else [],
             "search_model": "smeared" if self._smeared_search else "same",
             "k_target": cfg.k_target,
             "k_max": cfg.k_max,
@@ -626,6 +675,19 @@ class CycleRunner:
             out.append(p)
         return out
 
+    def _rate_kwargs(self) -> dict:
+        """CoupledOperator arguments for cfg.reaction_rate_mode."""
+        cfg = self.cfg
+        if cfg.reaction_rate_mode == "direct":
+            return {}
+        from openmc.mgxs import GROUP_STRUCTURES
+        opts = {"energies": list(GROUP_STRUCTURES[cfg.flux_groups])}
+        if cfg.flux_direct_nuclides:
+            # FluxCollapseHelper tallies `reactions` for `nuclides`; nuclides alone tallies nothing
+            opts["nuclides"] = list(cfg.flux_direct_nuclides)
+            opts["reactions"] = list(cfg.flux_direct_reactions)
+        return {"reaction_rate_mode": "flux", "reaction_rate_opts": opts}
+
     def _deplete(self, model: openmc.Model, cycle_dir: str) -> str:
         """Run (or resume) this cycle's depletion; return the results path."""
         timesteps = self.cfg.timesteps
@@ -645,7 +707,7 @@ class CycleRunner:
         os.chdir(cycle_dir)
         try:
             operator = openmc.deplete.CoupledOperator(
-                model, self.cfg.chain_file, prev_results=prev_results
+                model, self.cfg.chain_file, prev_results=prev_results, **self._rate_kwargs()
             )
             integrator = openmc.deplete.CECMIntegrator(
                 operator,
@@ -659,22 +721,79 @@ class CycleRunner:
         return dep_h5
 
     def _model(self, in_core: dict, mats: dict, profile: str, rods: dict,
-               smeared: bool = False) -> openmc.Model:
-        """The core with `mats` ({assembly: [zone materials]}) and absorbers at `rods`."""
-        prof = RUN_PROFILES[profile]
-        return build_model_per_assembly(
+               smeared: bool = False, warm_source: Optional[Path] = None) -> openmc.Model:
+        """The core with `mats` ({assembly: [zone materials]}) and absorbers at `rods`.
+        warm_source: a fission-source file to start from (warm_settings)."""
+        model = build_model_per_assembly(
             positions=self._positions_for(in_core),
             per_asm_fuel_mats=mats,
             base_mats_dict=self._base_mats_dict,
-            settings_override={
-                "particles": prof["particles"],
-                "batches":   prof["batches"],
-                "inactive":  prof["inactive"],
-            },
+            settings_override=warm_settings(RUN_PROFILES[profile], warm_source, self.cfg.warm_inactive),
             axial=self._axial,
             pin_lattices=None if smeared else self._pin_lattices,
             rods=rods,
         )
+        return model
+
+    # ------------------------------------------------------------ search transport
+
+    @staticmethod
+    def _core_key(in_core: dict) -> tuple:
+        """Identity of a core for warm starts: which assembly sits in which slot."""
+        return tuple(sorted((e.position_id, mid) for mid, e in in_core.items()))
+
+    def _search_keff(self, in_core: dict, mats: dict, rods: dict, workdir: Path) -> tuple[float, float, bool]:
+        """
+        One search transport on the search model: k, 1σ, and whether it was warm-started.
+        Starts from the last search's fission source when that was the same core
+        (search_warm_start), and keeps this run's final source for the next one.  Runs on
+        the GPU worker with search_backend "gpu", falling back to this container.
+        """
+        cfg = self.cfg
+        workdir.mkdir(parents=True, exist_ok=True)
+        key = self._core_key(in_core)
+        warm = self.run_dir / "search_source.h5"
+        use = cfg.search_warm_start and self._warm_key == key and warm.exists()
+        source = warm.resolve() if use else None
+
+        if cfg.search_backend == "gpu":
+            from fuel_cycle.gpu_transport import GPUUnavailable, submit
+            model = self._model(in_core, mats, cfg.gpu_search_profile, rods,
+                                smeared=self._smeared_search, warm_source=source)
+            xml = workdir / "xml"
+            model.export_to_xml(directory=str(xml))
+            new_src = workdir / "source_gpu.h5"
+            try:
+                res = submit(xml, self.run_dir / "gpu_spool", source=source,
+                             source_out=new_src if cfg.search_warm_start else None,
+                             timeout_s=cfg.gpu_timeout_s, label=f"{self.run_dir.name}")
+                self._keep_warm(new_src if res["source"] else None, key)
+                self._last_search_warm, self._last_search_backend = use, f"gpu:{res['card']}"
+                return float(res["k"]), float(res["k_sd"]), use
+            except GPUUnavailable as e:
+                print(f"  WARNING: GPU search transport unavailable ({e}); running it on the CPU")
+
+        model = self._model(in_core, mats, cfg.search_profile, rods, smeared=self._smeared_search,
+                            warm_source=source)
+        if cfg.search_warm_start:
+            model.settings.sourcepoint = {"batches": [model.settings.batches], "separate": True,
+                                          "write": True, "overwrite": True}
+        with openmc.StatePoint(model.run(cwd=str(workdir))) as sp:
+            k = sp.keff
+        src = workdir / "source.h5"
+        if not src.exists():
+            src = workdir / f"source.{model.settings.batches}.h5"
+        self._keep_warm(src if cfg.search_warm_start and src.exists() else None, key)
+        self._last_search_warm, self._last_search_backend = use, "cpu"
+        return k.n, k.s, use
+
+    def _keep_warm(self, src: Optional[Path], key: tuple) -> None:
+        """Make src the warm-start source for core `key` (None: no warm source)."""
+        if src is None:
+            self._warm_key = None
+            return
+        shutil.copyfile(src, self.run_dir / "search_source.h5")
+        self._warm_key = key
 
     # ------------------------------------------------------------ rod programme
 
@@ -719,19 +838,20 @@ class CycleRunner:
             mats = Smearer(self._base_mats_dict).smear(
                 mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
         target = cfg.rod_k_target - bias
-        n_iter = 0
+        n_iter = n_warm = 0
+        backends: list[str] = []
 
         def evaluate(w: float) -> tuple[float, float]:
-            nonlocal n_iter
+            nonlocal n_iter, n_warm
             wd = workdir / f"iter_{n_iter:02d}"
             n_iter += 1
             wd.mkdir(parents=True, exist_ok=True)
-            model = self._model(in_core, mats, cfg.search_profile, self._rods(1.0 - w),
-                                smeared=self._smeared_search)
-            with openmc.StatePoint(model.run(cwd=str(wd))) as sp:
-                k = sp.keff
-            print(f"  rod search: insertion {1.0 - w:.3f} -> k = {k.n:.5f} ± {k.s:.5f}")
-            return k.n, k.s
+            k, s, warm = self._search_keff(in_core, mats, self._rods(1.0 - w), wd)
+            n_warm += warm
+            backends.append(self._last_search_backend)
+            print(f"  rod search: insertion {1.0 - w:.3f} -> k = {k:.5f} ± {s:.5f}"
+                  + (" (warm start)" if warm else "") + f" [{self._last_search_backend}]")
+            return k, s
 
         res = secant_search(evaluate, target, x0=1.0 - x0, tol_pcm=cfg.rod_tol_pcm,
                             max_iter=cfg.rod_max_iter, bounds=(0.0, 1.0), slope=cfg.rod_slope)
@@ -748,7 +868,8 @@ class CycleRunner:
             else:
                 status = "noise"
         return {"insertion": round(1.0 - res.x, 5), "k_search": res.k, "k_search_unc": res.k_unc,
-                "search_target": target, "status": status, "evaluations": n_iter}
+                "search_target": target, "status": status, "evaluations": n_iter,
+                "warm_starts": n_warm, "backends": backends}
 
     def _deplete_with_rods(self, state: CycleState, cycle: int,
                            per_asm_mats: dict) -> tuple[str, list]:
@@ -789,7 +910,8 @@ class CycleRunner:
             orig_dir = os.getcwd()
             os.chdir(cycle_dir)
             try:
-                operator = openmc.deplete.CoupledOperator(model, cfg.chain_file, prev_results=prev)
+                operator = openmc.deplete.CoupledOperator(model, cfg.chain_file, prev_results=prev,
+                                                          **self._rate_kwargs())
                 _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
                                   timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
             finally:
@@ -964,10 +1086,11 @@ class CycleRunner:
 
         cfg = self.cfg
         search_root = Path(self._cycle_dir(cycle)) / "reload_search"
-        n_iter = 0
+        n_iter = n_warm = 0
+        backends: list[str] = []
 
         def evaluate(scale: float) -> tuple[float, float]:
-            nonlocal n_iter
+            nonlocal n_iter, n_warm
             fresh, _ = self._reload(state, cycle, scale, dry_run=True)
             in_core = dict(state.in_core)
             in_core.update({e.material_id: e for e in fresh})
@@ -975,7 +1098,10 @@ class CycleRunner:
             n_iter += 1
             k, k_unc = self._transport_keff(in_core, cycle + 1, workdir, rods=(
                 self._rods(0.0) if self.cfg.rod_program else None))   # bank out: k_target = excess
-            print(f"  reload search: scale {scale:.5f} -> k = {k:.5f} ± {k_unc:.5f}")
+            n_warm += self._last_search_warm
+            backends.append(self._last_search_backend)
+            print(f"  reload search: scale {scale:.5f} -> k = {k:.5f} ± {k_unc:.5f}"
+                  + (" (warm start)" if self._last_search_warm else "") + f" [{self._last_search_backend}]")
             return k, k_unc
 
         bias = self._search_bias(state)
@@ -991,7 +1117,9 @@ class CycleRunner:
         with open(Path(self._cycle_dir(cycle)) / "reload_search.json", "w") as f:
             json.dump({"k_target": cfg.k_target, "search_target": target, "bias": bias,
                        "search_model": "smeared" if self._smeared_search else "same",
-                       "profile": cfg.search_profile,
+                       "profile": (cfg.gpu_search_profile if cfg.search_backend == "gpu"
+                                   else cfg.search_profile),
+                       "warm_starts": n_warm, "backends": backends,
                        **res.to_dict()}, f, indent=2)
         shutil.rmtree(search_root, ignore_errors=True)
 
@@ -1076,17 +1204,14 @@ class CycleRunner:
         search model (smeared copy for pin-level runs, see _smeared_search).
         rods: universe -> RodSpec overriding the loadout's insertions (rod searches).
         """
-        workdir.mkdir(parents=True, exist_ok=True)
         mats = self._build_per_assembly_mats(in_core, cycle)
         if self._smeared_search:
             mats = Smearer(self._base_mats_dict).smear(
                 mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
-        model = self._model(in_core, mats, self.cfg.search_profile,
-                            rods if rods is not None else rods_from_types(self._asm_types),
-                            smeared=self._smeared_search)
-        with openmc.StatePoint(model.run(cwd=str(workdir))) as sp:
-            k = sp.keff
-        return k.n, k.s
+        k, s, warm = self._search_keff(in_core, mats,
+                                       rods if rods is not None else rods_from_types(self._asm_types),
+                                       workdir)
+        return k, s
 
     def _reload(
         self, state: CycleState, cycle: int, scale: float = 1.0, dry_run: bool = False,
@@ -1200,6 +1325,9 @@ class CycleRunner:
 if __name__ == "__main__":
     import argparse
 
+    # Line-buffered prints: GPU searches run no subprocess between them, so block-buffered
+    # output (jobq logs are files) would sit unflushed behind openmc.lib's own output.
+    sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(
         description="Multi-cycle PRISM recycle run (reactor-grade Pu by default)."
     )
@@ -1241,6 +1369,28 @@ if __name__ == "__main__":
     ap.add_argument("--search-model", choices=("smeared", "same"), default="smeared",
                     help="pin-level runs: search on a smeared copy of the core, bias-corrected "
                          "(default), or on the pin model itself")
+    ap.add_argument("--warm-start", action=argparse.BooleanOptionalAction, default=True,
+                    help="start each search transport from the previous one's fission source when "
+                         "it was the same core, with --warm-inactive inactive batches (default: on)")
+    ap.add_argument("--warm-inactive", type=int, default=5,
+                    help="inactive batches of a warm-started search transport (default: 5)")
+    ap.add_argument("--search-backend", choices=("cpu", "gpu"),
+                    help="where search transports run: this container (cpu) or the GPU worker "
+                         "gpuq.py (gpu, falls back to cpu) (default: the loadout's "
+                         "fuel_cycle.search_backend, else cpu)")
+    ap.add_argument("--gpu-search-profile", choices=RUN_PROFILES, default="gpu_search",
+                    help="transport statistics for GPU search solves (default: gpu_search)")
+    ap.add_argument("--reaction-rate-mode", choices=("direct", "flux"),
+                    help="depletion reaction rates: tallied per nuclide (direct, default) or "
+                         "collapsed from a multigroup flux per material (flux; run dir gets __rrflux)")
+    ap.add_argument("--flux-groups", default=None,
+                    help="group structure for --reaction-rate-mode flux (openmc.mgxs.GROUP_STRUCTURES "
+                         "name; default ECCO-1968)")
+    ap.add_argument("--flux-direct-nuclides",
+                    help="comma-separated nuclides still tallied directly in flux mode (hybrid)")
+    ap.add_argument("--flux-direct-reactions",
+                    help="comma-separated reactions tallied for --flux-direct-nuclides "
+                         "(default: fission,(n,gamma))")
     ap.add_argument("--rods", action=argparse.BooleanOptionalAction, default=None,
                     help="rod programme: move the control bank before every depletion step to "
                          "hold k = --rod-k-target (default: the loadout's fuel_cycle.rod_program)")
@@ -1264,9 +1414,17 @@ if __name__ == "__main__":
     n_zones = opts.axial_zones or load_axial(opts.loadout).axial_zones
     shuffle = opts.shuffle or mission.get("shuffle", "in_place")
     rod_program = bool(pick(opts.rods, "rod_program", False))
+    rr_mode = pick(opts.reaction_rate_mode, "reaction_rate_mode", "direct")
+    flux_groups = pick(opts.flux_groups, "flux_groups", "ECCO-1968")
+    direct_nucs = (opts.flux_direct_nuclides.split(",") if opts.flux_direct_nuclides
+                   else mission.get("flux_direct_nuclides", []))
+    from openmc.mgxs import GROUP_STRUCTURES
+    if flux_groups not in GROUP_STRUCTURES:
+        ap.error(f"unknown group structure {flux_groups!r}")
     detail = (("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
               + ("" if shuffle == "in_place" else f"__sh-{shuffle}")
-              + ("__rods" if rod_program else ""))
+              + ("__rods" if rod_program else "")
+              + ("__rrflux" if rr_mode == "flux" else ""))
     run_dir = opts.run_dir or (
         f"runs/{name}__cycles{detail}" if opts.profile == "standard"
         else f"runs/{name}__cycles{detail}__{opts.profile}"
@@ -1286,11 +1444,20 @@ if __name__ == "__main__":
         max_step_days=opts.max_step_days,
         search_profile=opts.search_profile,
         search_model=opts.search_model,
+        search_warm_start=opts.warm_start,
+        warm_inactive=opts.warm_inactive,
+        search_backend=pick(opts.search_backend, "search_backend", "cpu"),
+        gpu_search_profile=opts.gpu_search_profile,
         pin_level=pin_level,
         axial_zones=n_zones,
         rod_program=rod_program,
         rod_bank=tuple(mission.get("rod_bank", ["control"])),
         rod_k_target=pick(opts.rod_k_target, "rod_k_target", 1.0),
+        reaction_rate_mode=rr_mode,
+        flux_groups=flux_groups,
+        flux_direct_nuclides=tuple(direct_nucs),
+        flux_direct_reactions=tuple(opts.flux_direct_reactions.split(",") if opts.flux_direct_reactions
+                                    else mission.get("flux_direct_reactions", ["fission", "(n,gamma)"])),
     )
     print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "
           f"k target {cfg.k_target} (max {cfg.k_max})")

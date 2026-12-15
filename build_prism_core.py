@@ -48,6 +48,11 @@ RUN_PROFILES = {
     # the ~100 pcm k-eff uncertainty usually accepted for burnup work.
     "burnup": dict(particles=100_000, batches=100, inactive=50,
                    timesteps=[5, 25, 60, 90, 90, 90]),
+    # Search transports on the B60 GPUs (cycle_runner --search-backend gpu): GPUs need large
+    # batches (21k p/s at 500k, 13k p/s at 100k on a depleted core), so fewer, bigger batches;
+    # warm-started points run 5 + 6 batches.  ~1.5M active histories, ~55 pcm.  Transport only.
+    "gpu_search": dict(particles=250_000, batches=26, inactive=20,
+                       timesteps=[5, 25, 60, 90, 90, 90]),
     # T5.1 target statistics (≤15 pcm); expensive.
     "production": dict(particles=5_000_000, batches=600, inactive=100,
                        timesteps=[TIMESTEP_DAYS] * N_CYCLES),

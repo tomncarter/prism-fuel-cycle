@@ -1193,6 +1193,17 @@ def build_html(refresh: int | None = None, msg: str = "", ok: bool = True) -> st
     if sysinfo["gpus"]:
         names = _gpu_container_names()
         out.extend(gpu_tile(g, names) for g in sysinfo["gpus"])
+        hb = _read_json(ROOT / "queue" / "gpuq_heartbeat.json")   # gpuq.py
+        spool = [Path(p).parent for p in glob.glob(str(RUNS / "*" / "gpu_spool" / "*" / "job.json"))]
+        pend = sum(1 for j in spool if not (j / "claim").exists())
+        runn = sum(1 for j in spool if (j / "claim").exists() and not (j / "result.json").exists())
+        if hb:
+            alive = time.time() - hb.get("time", 0) < 120
+            out.append(f"<div class='tile'><div class='l'>GPU worker (gpuq.py)</div>"
+                       f"<div class='v'>{runn} running · {pend} queued</div>"
+                       f"<div>{chip('pass' if alive else 'fail', 'alive' if alive else 'stale')}</div>"
+                       f"<div class='l' style='margin-top:6px'>heartbeat {ago(hb.get('time', 0))} · "
+                       f"{esc(hb.get('image', ''))}</div></div>")
     out.append(f"<div class='tile'><div class='l'>Load average 1/5/15 min</div><div class='v'>{' / '.join(sysinfo['load'])}</div></div>")
     bk = _read_json(ROOT / "logs" / "backup_status.json")   # written by backup_nas.sh
     if bk:

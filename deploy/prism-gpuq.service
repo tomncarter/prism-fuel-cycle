@@ -1,0 +1,24 @@
+# systemd user unit for the GPU worker (gpuq.py run): runs the cycle runner's GPU search
+# transports (--search-backend gpu) on the Intel B60s.  Install:
+#   cp deploy/prism-gpuq.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-gpuq
+#   tail -f logs/gpuq.log                       # jobs started / finished
+# KillMode=process: GPU containers run detached (gpuq-<job>) and report through exit_code
+# files, so restarting the worker leaves running transports alone.
+# `sg docker`: see prism-jobq.service.
+[Unit]
+Description=PRISM GPU worker (search transports on the Intel B60s)
+After=docker.service
+
+[Service]
+WorkingDirectory=%h/prism-fuel-cycle
+ExecStart=/usr/bin/sg docker -c "exec /usr/bin/python3 %h/prism-fuel-cycle/gpuq.py run --interval 2"
+# The user journal isn't persistent on this host: keep the worker's own log.
+StandardOutput=append:%h/prism-fuel-cycle/logs/gpuq.log
+StandardError=inherit
+KillMode=process
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

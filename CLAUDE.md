@@ -104,6 +104,28 @@ names keep the slot an assembly was loaded in. State tracks FIMA per assembly an
 ./run_openmc.sh python -m fuel_cycle.shuffle_map runs/<run> [--cycle N] [--compare runs/<in_place run>]   # → <run>/shuffle/
 ```
 
+Warm-started searches (`--warm-start`, default on; `--warm-inactive 5`): each search transport writes its
+final fission source to `runs/<run>/search_source.h5`, and the next one on the same core (same assemblies in
+the same slots: a cycle's rod searches, reload-search trials after the first) starts from it with 5 inactive
+batches instead of the profile's 20, keeping the active batches. A reloaded/shuffled core starts cold.
+`reload_search.json` / `rod_program.json` record `warm_starts` and `backends`.
+
+GPU search transports (`--search-backend gpu` or `fuel_cycle.search_backend`; profile `gpu_search`, 250k
+particles): the runner exports the search model, converts it for the 0.13 GPU fork (`fuel_cycle/gpu_xml.py`,
+`fuel_cycle/gpu_transport.py`; source files lose/regain 0.15's `time` field) and drops it in
+`runs/<run>/gpu_spool/<job>/`; the host worker `gpuq.py` (stdlib, `deploy/prism-gpuq.service`) runs it on a free
+B60 (one job per card, the card's NUMA node memory and its 2 reserved cores) and writes `result.json`. No
+worker heartbeat (`queue/gpuq_heartbeat.json`), a failure or a timeout falls back to the CPU. The fork reads
+~−15…+60 pcm vs 0.15 (2026-12-14 benchmarks); only pin-level runs' search bias absorbs that.
+`fuel_cycle.loading_search` and `fuel_cycle.rod_worth` take `--backend gpu [--gpu-profile gpu_search]`
+(`gpu_transport.run_keffs`: exports every model, submits them all at once, CPU fallback at `--profile`);
+rod-worth points run in parallel, one per card, and are cached as `<point>/keff.json`. GPU trials keep
+no statepoint, so `vf_sweep` (reads CR tallies) stays on the CPU.
+```bash
+python3 gpuq.py run        # worker (or the systemd unit)
+python3 gpuq.py status     # cards, heartbeat, pending/running jobs
+```
+
 Searches in pin-level runs (`--search-model smeared`, default) run on a smeared copy of the same core
 (`fuel_cycle/smeared.py`: slug + bond Na + HT9 clad + wire/coolant mixed by area, atoms conserved), with
 the pin-vs-smeared k bias (BOEC pin k − previous search prediction, mean of last 3) taken off the target.

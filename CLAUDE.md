@@ -121,6 +121,24 @@ worker heartbeat (`queue/gpuq_heartbeat.json`), a failure or a timeout falls bac
 (`gpu_transport.run_keffs`: exports every model, submits them all at once, CPU fallback at `--profile`);
 rod-worth points run in parallel, one per card, and are cached as `<point>/keff.json`. GPU trials keep
 no statepoint, so `vf_sweep` (reads CR tallies) stays on the CPU.
+
+Depletion reaction rates (`--reaction-rate-mode direct|flux`, `--flux-groups ECCO-1968`,
+`--flux-direct-nuclides`, `--flux-direct-reactions` default `fission,(n,gamma),(n,2n)`; run dir `__rrflux`):
+flux mode collapses a per-material multigroup flux with pointwise XS. Pure flux mode is **wrong for these
+cores** (2026-12-15, breakeven_k103 one cycle: U238 capture +9%, Pu239 production +33%, EOC k +1700 pcm;
+no URR self-shielding); hybrid (12 actinides' fission + (n,γ) tallied directly) matches direct within 0.3%.
+`FluxCollapseHelper` tallies `reactions` × `nuclides` — nuclides alone tally nothing.
+GPU depletion (`--depletion-backend gpu`, `--gpu-deplete-profile gpu_burnup`; run dir `__gpudep`):
+`fuel_cycle/gpu_deplete.py` `GPUCoupledOperator` = CoupledOperator in hybrid flux mode whose transports run
+via gpuq (flux + direct-rate tallies, direct nuclides floored at 1e-20 atom/b-cm as the fork lacks
+`multiply_density=False`; warm-started from the previous solve; CPU fallback). Fork statepoints are made
+0.15-readable by patching the format version (`gpu_transport.statepoint_to_v015`) and saved as
+`openmc_simulation_n{i}.h5`, so CR/shuffle/figures work; they lack `power_axial` (mesh). Speed: 15M
+histories in 134 s on fresh fuel, ~470 s for a warm 7.5M on depleted fuel (one B60).
+Validated 2026-12-15 (`runs/rrtest_gpu` vs `rrtest_direct`, breakeven_k103, 700 d / 14 steps, 29 solves, no
+fallbacks): k within ~1σ per step, actinide EOC inventories within 0.1% (U236/U234 +0.3–0.7%, Cm244 −0.6%),
+Np237 +1.3% (same as CPU hybrid, so a flux-mode effect). ~8 min/solve at σ ≈ 30 pcm vs ~73 min estimated for
+the CPU `burnup` profile (≈9×). The Bi209/Po209 "is negative" warnings (~1e-21) appear in CPU runs too.
 ```bash
 python3 gpuq.py run        # worker (or the systemd unit)
 python3 gpuq.py status     # cards, heartbeat, pending/running jobs

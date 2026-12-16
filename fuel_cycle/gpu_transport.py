@@ -93,15 +93,33 @@ def source_to_v015(src: Path, dst: Path) -> None:
 
 # ---------------------------------------------------------------- jobs
 
-def prepare_job(xml_dir: Path, job_dir: Path, source: Optional[Path], write_source: bool) -> None:
-    """Convert the 0.15 XML in xml_dir (model.export_to_xml) into a fork job in job_dir."""
+STATEPOINT_VERSION_V015 = (18, 1)
+
+
+def statepoint_to_v015(src: Path, dst: Path) -> None:
+    """
+    Copy a fork statepoint (format 17.0) as one OpenMC 0.15 reads (18.1).  The groups 0.15
+    reads (keff, tallies, filters, source bank) have the same layout; only the version check
+    differs (checked 2026-12-15 against the t1 bench: every cell tally within 0.5% of 0.15's).
+    """
+    tmp = Path(str(dst) + ".tmp")
+    shutil.copyfile(src, tmp)
+    with h5py.File(tmp, "r+") as f:
+        f.attrs["version"] = np.array(STATEPOINT_VERSION_V015, dtype=np.int32)
+    os.replace(tmp, dst)
+
+
+def prepare_job(xml_dir: Path, job_dir: Path, source: Optional[Path], write_source: bool,
+                tallies: str = "none") -> None:
+    """Convert the 0.15 XML in xml_dir (model.export_to_xml) into a fork job in job_dir.
+    tallies: "none" (searches only need k) or "cell" (keep what the fork scores correctly)."""
     job_dir.mkdir(parents=True, exist_ok=True)
     for f in ("geometry.xml", "materials.xml"):
         shutil.copyfile(xml_dir / f, job_dir / f)
     mats = ET.parse(xml_dir / "materials.xml").getroot()
     tal_path = xml_dir / "tallies.xml"
     tal = ET.parse(tal_path) if tal_path.exists() else ET.ElementTree(ET.Element("tallies"))
-    filter_tallies(tal.getroot(), "none", material_nuclides(mats))   # searches only need k
+    filter_tallies(tal.getroot(), tallies, material_nuclides(mats))
     tal.write(job_dir / "tallies.xml", xml_declaration=True, encoding="utf-8")
 
     st = ET.parse(xml_dir / "settings.xml")
@@ -124,17 +142,20 @@ def prepare_job(xml_dir: Path, job_dir: Path, source: Optional[Path], write_sour
 
 
 def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out: Optional[Path] = None,
-           timeout_s: float = 6 * 3600, poll_s: float = 2.0, label: str = "") -> dict:
+           timeout_s: float = 6 * 3600, poll_s: float = 2.0, label: str = "",
+           tallies: str = "none", statepoint_out: Optional[Path] = None) -> dict:
     """
     Run the exported model in xml_dir on a GPU; block until done.  Returns result.json
     (k, k_sd, card, ...).  With source_out, the final fission source is written there in 0.15
-    format (result["source"] = True) when the fork produced one.
+    format (result["source"] = True) when the fork produced one.  tallies="cell" keeps the
+    tallies the fork scores correctly; statepoint_out then receives the statepoint, made
+    readable by OpenMC 0.15 (statepoint_to_v015).
     """
     root = repo_root()
     if not worker_alive(root):
         raise GPUUnavailable("no GPU worker (gpuq.py) heartbeat")
     job = spool / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    prepare_job(Path(xml_dir), job, source, write_source=source_out is not None)
+    prepare_job(Path(xml_dir), job, source, write_source=source_out is not None, tallies=tallies)
     # the container writes as root and gpuq.py runs as the user: let it write its results here
     for d in (spool, job):
         os.chmod(d, 0o777)
@@ -158,6 +179,11 @@ def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out
     if source_out is not None and (job / "source.h5").exists():
         source_to_v015(job / "source.h5", Path(source_out))
         res["source"] = True
+    if statepoint_out is not None:
+        sps = sorted(job.glob("statepoint.*.h5"), key=lambda p: int(p.stem.split(".")[1]))
+        if not sps:
+            raise GPUUnavailable(f"GPU job {job.name} wrote no statepoint")
+        statepoint_to_v015(sps[-1], Path(statepoint_out))
     res["job"] = job.name
     shutil.rmtree(job, ignore_errors=True)   # failed jobs are kept for their logs
     return res

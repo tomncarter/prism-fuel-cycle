@@ -185,7 +185,13 @@ class CycleRunnerConfig:
     reaction_rate_mode: str = "direct"
     flux_groups: str = "ECCO-1968"
     flux_direct_nuclides: tuple = ()
-    flux_direct_reactions: tuple = ("fission", "(n,gamma)")
+    flux_direct_reactions: tuple = ("fission", "(n,gamma)", "(n,2n)")
+
+    # Where depletion transports run: "cpu" (openmc.lib in this container, cfg.profile) or
+    # "gpu" (fuel_cycle.gpu_deplete.GPUCoupledOperator: hybrid flux mode, solves on the GPU
+    # worker at gpu_deplete_profile, warm-started from the previous solve, CPU fallback).
+    depletion_backend: str = "cpu"
+    gpu_deplete_profile: str = "gpu_burnup"
 
     # Convergence (T7.1 / T7.3)
     equilibrium_window: int = 3            # cycles to check for stability
@@ -492,6 +498,8 @@ class CycleRunner:
             "flux_groups": cfg.flux_groups if cfg.reaction_rate_mode == "flux" else None,
             "flux_direct_nuclides": list(cfg.flux_direct_nuclides),
             "flux_direct_reactions": list(cfg.flux_direct_reactions) if cfg.flux_direct_nuclides else [],
+            "depletion_backend": cfg.depletion_backend,
+            "gpu_deplete_profile": cfg.gpu_deplete_profile if cfg.depletion_backend == "gpu" else None,
             "search_model": "smeared" if self._smeared_search else "same",
             "k_target": cfg.k_target,
             "k_max": cfg.k_max,
@@ -688,6 +696,25 @@ class CycleRunner:
             opts["reactions"] = list(cfg.flux_direct_reactions)
         return {"reaction_rate_mode": "flux", "reaction_rate_opts": opts}
 
+    def _operator(self, model: openmc.Model, cycle_dir: str, prev_results):
+        """The depletion operator for cfg.depletion_backend.  Call before chdir(cycle_dir)."""
+        cfg = self.cfg
+        if cfg.depletion_backend != "gpu":
+            return lambda: openmc.deplete.CoupledOperator(model, cfg.chain_file, prev_results=prev_results,
+                                                          **self._rate_kwargs())
+        from openmc.mgxs import GROUP_STRUCTURES
+        from fuel_cycle.gpu_deplete import GPUCoupledOperator
+        work = Path(cycle_dir).resolve() / "gpu_deplete"
+        work.mkdir(parents=True, exist_ok=True)
+        os.chmod(work, 0o777)
+        prof = RUN_PROFILES[cfg.gpu_deplete_profile]
+        kw = dict(gpu_settings={k: prof[k] for k in ("particles", "batches", "inactive")},
+                  spool=self.run_dir.resolve() / "gpu_spool", workdir=work, source_path=work / "source.h5",
+                  warm_inactive=cfg.warm_inactive, energies=GROUP_STRUCTURES[cfg.flux_groups],
+                  direct_nuclides=cfg.flux_direct_nuclides, direct_reactions=cfg.flux_direct_reactions,
+                  timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name)
+        return lambda: GPUCoupledOperator(model, cfg.chain_file, prev_results=prev_results, **kw)
+
     def _deplete(self, model: openmc.Model, cycle_dir: str) -> str:
         """Run (or resume) this cycle's depletion; return the results path."""
         timesteps = self.cfg.timesteps
@@ -703,12 +730,11 @@ class CycleRunner:
             remaining = timesteps[done:]
             print(f"  Resuming depletion at step {done}/{len(timesteps)}")
 
+        make_operator = self._operator(model, cycle_dir, prev_results)
         orig_dir = os.getcwd()
         os.chdir(cycle_dir)
         try:
-            operator = openmc.deplete.CoupledOperator(
-                model, self.cfg.chain_file, prev_results=prev_results, **self._rate_kwargs()
-            )
+            operator = make_operator()
             integrator = openmc.deplete.CECMIntegrator(
                 operator,
                 timesteps=remaining,
@@ -907,11 +933,11 @@ class CycleRunner:
             last = pos["insertion"]
             print(f"  step {i}/{len(timesteps)}: bank at {last:.3f} ({pos['status']})")
             model = self._model(state.in_core, per_asm_mats, cfg.profile, self._rods(last))
+            make_operator = self._operator(model, cycle_dir, prev)
             orig_dir = os.getcwd()
             os.chdir(cycle_dir)
             try:
-                operator = openmc.deplete.CoupledOperator(model, cfg.chain_file, prev_results=prev,
-                                                          **self._rate_kwargs())
+                operator = make_operator()
                 _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
                                   timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
             finally:
@@ -1391,6 +1417,12 @@ if __name__ == "__main__":
     ap.add_argument("--flux-direct-reactions",
                     help="comma-separated reactions tallied for --flux-direct-nuclides "
                          "(default: fission,(n,gamma))")
+    ap.add_argument("--depletion-backend", choices=("cpu", "gpu"),
+                    help="where depletion transports run: this container (cpu) or the GPU worker "
+                         "(gpu: hybrid flux mode at --gpu-deplete-profile, CPU fallback; run dir gets "
+                         "__gpudep) (default: the loadout's fuel_cycle.depletion_backend, else cpu)")
+    ap.add_argument("--gpu-deplete-profile", choices=RUN_PROFILES, default="gpu_burnup",
+                    help="transport statistics for GPU depletion solves (default: gpu_burnup)")
     ap.add_argument("--rods", action=argparse.BooleanOptionalAction, default=None,
                     help="rod programme: move the control bank before every depletion step to "
                          "hold k = --rod-k-target (default: the loadout's fuel_cycle.rod_program)")
@@ -1414,17 +1446,23 @@ if __name__ == "__main__":
     n_zones = opts.axial_zones or load_axial(opts.loadout).axial_zones
     shuffle = opts.shuffle or mission.get("shuffle", "in_place")
     rod_program = bool(pick(opts.rods, "rod_program", False))
-    rr_mode = pick(opts.reaction_rate_mode, "reaction_rate_mode", "direct")
+    dep_backend = pick(opts.depletion_backend, "depletion_backend", "cpu")
+    rr_mode = pick(opts.reaction_rate_mode, "reaction_rate_mode", "flux" if dep_backend == "gpu" else "direct")
+    if dep_backend == "gpu" and rr_mode != "flux":
+        ap.error("--depletion-backend gpu needs --reaction-rate-mode flux (the fork can't afford direct tallies)")
     flux_groups = pick(opts.flux_groups, "flux_groups", "ECCO-1968")
     direct_nucs = (opts.flux_direct_nuclides.split(",") if opts.flux_direct_nuclides
                    else mission.get("flux_direct_nuclides", []))
+    if dep_backend == "gpu" and not direct_nucs:
+        from fuel_cycle.gpu_deplete import DIRECT_NUCLIDES
+        direct_nucs = list(DIRECT_NUCLIDES)
     from openmc.mgxs import GROUP_STRUCTURES
     if flux_groups not in GROUP_STRUCTURES:
         ap.error(f"unknown group structure {flux_groups!r}")
     detail = (("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
               + ("" if shuffle == "in_place" else f"__sh-{shuffle}")
               + ("__rods" if rod_program else "")
-              + ("__rrflux" if rr_mode == "flux" else ""))
+              + ("__gpudep" if dep_backend == "gpu" else "__rrflux" if rr_mode == "flux" else ""))
     run_dir = opts.run_dir or (
         f"runs/{name}__cycles{detail}" if opts.profile == "standard"
         else f"runs/{name}__cycles{detail}__{opts.profile}"
@@ -1457,7 +1495,10 @@ if __name__ == "__main__":
         flux_groups=flux_groups,
         flux_direct_nuclides=tuple(direct_nucs),
         flux_direct_reactions=tuple(opts.flux_direct_reactions.split(",") if opts.flux_direct_reactions
-                                    else mission.get("flux_direct_reactions", ["fission", "(n,gamma)"])),
+                                    else mission.get("flux_direct_reactions",
+                                                     ["fission", "(n,gamma)", "(n,2n)"])),
+        depletion_backend=dep_backend,
+        gpu_deplete_profile=opts.gpu_deplete_profile,
     )
     print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "
           f"k target {cfg.k_target} (max {cfg.k_max})")

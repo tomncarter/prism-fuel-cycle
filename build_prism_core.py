@@ -53,6 +53,11 @@ RUN_PROFILES = {
     # warm-started points run 5 + 6 batches.  ~1.5M active histories, ~55 pcm.  Transport only.
     "gpu_search": dict(particles=250_000, batches=26, inactive=20,
                        timesteps=[5, 25, 60, 90, 90, 90]),
+    # Depletion transports on the B60 GPUs (cycle_runner --depletion-backend gpu, hybrid flux
+    # mode): 20 inactive + 10 active x 500k = 5M active histories like "burnup"; steps after the
+    # first start warm (5 inactive).  10 active batches: the reported σ is a rough estimate.
+    "gpu_burnup": dict(particles=500_000, batches=30, inactive=20,
+                       timesteps=[5, 25, 60, 90, 90, 90]),
     # T5.1 target statistics (≤15 pcm); expensive.
     "production": dict(particles=5_000_000, batches=600, inactive=100,
                        timesteps=[TIMESTEP_DAYS] * N_CYCLES),

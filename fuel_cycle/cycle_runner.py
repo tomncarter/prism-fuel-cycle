@@ -41,8 +41,11 @@ import math
 import os
 import re
 import shutil
+import socket
 import sys
+import time
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
@@ -192,6 +195,8 @@ class CycleRunnerConfig:
     # worker at gpu_deplete_profile, warm-started from the previous solve, CPU fallback).
     depletion_backend: str = "cpu"
     gpu_deplete_profile: str = "gpu_burnup"
+    # CPU power_axial companion of each GPU beginning-of-step solve (None: off)
+    gpu_axial_profile: Optional[str] = "gpu_axial"
 
     # Convergence (T7.1 / T7.3)
     equilibrium_window: int = 3            # cycles to check for stability
@@ -413,6 +418,8 @@ class CycleRunner:
         self._eoc_cache: dict = {}       # cycle -> {material name: EOC openmc.Material}
         self._driver_types: frozenset = frozenset()
         self._blanket_types: frozenset = frozenset()
+        self._timing: dict = {}          # this cycle's wall-clock record -> cycle_NNN/timing.json
+        self._search_kind = "search"     # what _search_keff is searching for ("rod", "reload")
 
     # ------------------------------------------------------------------ public
 
@@ -475,6 +482,40 @@ class CycleRunner:
 
     # --------------------------------------------------------------- private
 
+    @contextmanager
+    def _timed(self, phase: str):
+        """Add the wall time of the block to this cycle's timing record under `phase`."""
+        t0 = time.time()
+        try:
+            yield
+        finally:
+            d = self._timing.setdefault("phases", {}).setdefault(phase, {"seconds": 0.0, "count": 0})
+            d["seconds"] = round(d["seconds"] + time.time() - t0, 1)
+            d["count"] += 1
+
+    def _start_timing(self, cycle: int, cycle_dir: str) -> None:
+        cfg = self.cfg
+        self._timing = {
+            "cycle": cycle, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "t0": time.time(), "host": socket.gethostname(),
+            "numa_node": os.environ.get("NUMA_NODE"), "omp_threads": os.environ.get("OMP_NUM_THREADS"),
+            "profile": cfg.profile, "depletion_backend": cfg.depletion_backend,
+            "gpu_deplete_profile": cfg.gpu_deplete_profile if cfg.depletion_backend == "gpu" else None,
+            "search_backend": cfg.search_backend,
+            "search_profile": cfg.gpu_search_profile if cfg.search_backend == "gpu" else cfg.search_profile,
+            "pin_level": bool(self._pin_lattices), "axial_zones": self._n_zones,
+            "rod_program": bool(cfg.rod_program), "n_steps": len(cfg.timesteps),
+            "resumed": os.path.exists(os.path.join(cycle_dir, "depletion_results.h5")),
+            "phases": {}, "steps": [], "searches": [],
+        }
+
+    def _write_timing(self, cycle_dir: str) -> None:
+        t = dict(self._timing)
+        t["wall_s"] = round(time.time() - t.pop("t0"), 1)
+        t["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        with open(os.path.join(cycle_dir, "timing.json"), "w") as f:
+            json.dump(t, f, indent=1)
+
     def _write_run_config(self, state: CycleState, n_cycles: int) -> None:
         """Record this launch's settings (read by status_dashboard.py)."""
         import sys
@@ -500,6 +541,7 @@ class CycleRunner:
             "flux_direct_reactions": list(cfg.flux_direct_reactions) if cfg.flux_direct_nuclides else [],
             "depletion_backend": cfg.depletion_backend,
             "gpu_deplete_profile": cfg.gpu_deplete_profile if cfg.depletion_backend == "gpu" else None,
+            "gpu_axial_profile": cfg.gpu_axial_profile if cfg.depletion_backend == "gpu" else None,
             "search_model": "smeared" if self._smeared_search else "same",
             "k_target": cfg.k_target,
             "k_max": cfg.k_max,
@@ -712,7 +754,10 @@ class CycleRunner:
                   spool=self.run_dir.resolve() / "gpu_spool", workdir=work, source_path=work / "source.h5",
                   warm_inactive=cfg.warm_inactive, energies=GROUP_STRUCTURES[cfg.flux_groups],
                   direct_nuclides=cfg.flux_direct_nuclides, direct_reactions=cfg.flux_direct_reactions,
-                  timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name)
+                  timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name,
+                  axial_settings=({k: RUN_PROFILES[cfg.gpu_axial_profile][k]
+                                   for k in ("particles", "batches", "inactive")}
+                                  if cfg.gpu_axial_profile else None))
         return lambda: GPUCoupledOperator(model, cfg.chain_file, prev_results=prev_results, **kw)
 
     def _deplete(self, model: openmc.Model, cycle_dir: str) -> str:
@@ -775,6 +820,17 @@ class CycleRunner:
         (search_warm_start), and keeps this run's final source for the next one.  Runs on
         the GPU worker with search_backend "gpu", falling back to this container.
         """
+        t0 = time.time()
+        try:
+            return self._search_keff_inner(in_core, mats, rods, workdir)
+        finally:
+            if self._timing:
+                self._timing["searches"].append({
+                    "kind": self._search_kind, "backend": self._last_search_backend,
+                    "warm": bool(self._last_search_warm), "seconds": round(time.time() - t0, 1)})
+
+    def _search_keff_inner(self, in_core: dict, mats: dict, rods: dict,
+                           workdir: Path) -> tuple[float, float, bool]:
         cfg = self.cfg
         workdir.mkdir(parents=True, exist_ok=True)
         key = self._core_key(in_core)
@@ -928,8 +984,12 @@ class CycleRunner:
         for i in range(done, len(timesteps)):
             mats = per_asm_mats if prev is None else self._regroup(
                 self._export(cycle_dir, prev, -1), state.in_core)
-            pos = self._rod_search(state.in_core, mats, cycle,
-                                   Path(cycle_dir) / "rod_search", last, bias)
+            t_step = time.time()
+            self._search_kind = "rod"
+            with self._timed("rod_search"):
+                pos = self._rod_search(state.in_core, mats, cycle,
+                                       Path(cycle_dir) / "rod_search", last, bias)
+            t_dep = time.time()
             last = pos["insertion"]
             print(f"  step {i}/{len(timesteps)}: bank at {last:.3f} ({pos['status']})")
             model = self._model(state.in_core, per_asm_mats, cfg.profile, self._rods(last))
@@ -937,11 +997,16 @@ class CycleRunner:
             orig_dir = os.getcwd()
             os.chdir(cycle_dir)
             try:
-                operator = make_operator()
-                _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
-                                  timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
+                with self._timed("depletion"):
+                    operator = make_operator()
+                    _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
+                                      timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
             finally:
                 os.chdir(orig_dir)
+            self._timing["steps"].append({"step": i, "days": timesteps[i],
+                                          "rod_search_s": round(t_dep - t_step, 1),
+                                          "depletion_s": round(time.time() - t_dep, 1),
+                                          "rod_evaluations": pos.get("evaluations")})
             prev = openmc.deplete.Results(dep_h5)
             k = prev.get_keff()[1][i]   # this step's BOS solve, at the new bank position
             log.append({"step": i, "days": timesteps[i], **pos,
@@ -964,13 +1029,15 @@ class CycleRunner:
     def _run_one_cycle(self, state: CycleState, cycle: int) -> CycleRecord:
         """Build model, run depletion, update state, return CycleRecord."""
         cycle_dir = self._cycle_dir(cycle)
+        self._start_timing(cycle, cycle_dir)
 
         # ---- Build per-assembly materials and model -------------------------
-        per_asm_mats = self._build_per_assembly_mats(state.in_core, cycle)
-        _pin_material_ids(per_asm_mats, cycle_dir, self._base_mats_dict.values())
-        model = self._model(state.in_core, per_asm_mats, self.cfg.profile,
-                            rods_from_types(self._asm_types))
-        model.export_to_xml(directory=cycle_dir)
+        with self._timed("build"):
+            per_asm_mats = self._build_per_assembly_mats(state.in_core, cycle)
+            _pin_material_ids(per_asm_mats, cycle_dir, self._base_mats_dict.values())
+            model = self._model(state.in_core, per_asm_mats, self.cfg.profile,
+                                rods_from_types(self._asm_types))
+            model.export_to_xml(directory=cycle_dir)
         with open(os.path.join(cycle_dir, "positions.json"), "w") as f:   # where each assembly sits
             json.dump({mid: dict(slot=e.position_id, q=e.q, r=e.r)
                        for mid, e in sorted(state.in_core.items())}, f, indent=1)
@@ -985,7 +1052,9 @@ class CycleRunner:
         if self.cfg.rod_program:
             dep_h5, rod_log = self._deplete_with_rods(state, cycle, per_asm_mats)
         else:
-            dep_h5 = self._deplete(model, cycle_dir)
+            with self._timed("depletion"):
+                dep_h5 = self._deplete(model, cycle_dir)
+        t_eoc = time.time()
         results = openmc.deplete.Results(dep_h5)
         boec_k, boec_u, eoec_k, eoec_u = _read_keff(results)
 
@@ -1031,10 +1100,17 @@ class CycleRunner:
                                           fima=slot_before[e.material_id][1])
                                      for e in newly_discharged])
 
+        self._timing.setdefault("phases", {})["eoc_and_refuel"] = {
+            "seconds": round(time.time() - t_eoc, 1), "count": 1}
+
         # ---- Fabricate fresh assemblies for the vacated slots ---------------
-        scale, predicted = self._search_reload(state, cycle)
-        fresh_entries, fab_totals = self._reload(state, cycle, scale)
-        self.batch_mgr.load_fresh(state, fresh_entries)
+        self._search_kind = "reload"
+        with self._timed("reload_search"):
+            scale, predicted = self._search_reload(state, cycle)
+        with self._timed("fabrication"):
+            fresh_entries, fab_totals = self._reload(state, cycle, scale)
+            self.batch_mgr.load_fresh(state, fresh_entries)
+        self._write_timing(cycle_dir)
 
         return CycleRecord(
             cycle=cycle,
@@ -1423,6 +1499,9 @@ if __name__ == "__main__":
                          "__gpudep) (default: the loadout's fuel_cycle.depletion_backend, else cpu)")
     ap.add_argument("--gpu-deplete-profile", choices=RUN_PROFILES, default="gpu_burnup",
                     help="transport statistics for GPU depletion solves (default: gpu_burnup)")
+    ap.add_argument("--gpu-axial-profile", choices=list(RUN_PROFILES) + ["none"], default="gpu_axial",
+                    help="statistics of the CPU power_axial companion run beside each GPU "
+                         "beginning-of-step solve ('none': no axial power for GPU depletion runs)")
     ap.add_argument("--rods", action=argparse.BooleanOptionalAction, default=None,
                     help="rod programme: move the control bank before every depletion step to "
                          "hold k = --rod-k-target (default: the loadout's fuel_cycle.rod_program)")
@@ -1499,6 +1578,7 @@ if __name__ == "__main__":
                                                      ["fission", "(n,gamma)", "(n,2n)"])),
         depletion_backend=dep_backend,
         gpu_deplete_profile=opts.gpu_deplete_profile,
+        gpu_axial_profile=None if opts.gpu_axial_profile == "none" else opts.gpu_axial_profile,
     )
     print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "
           f"k target {cfg.k_target} (max {cfg.k_max})")

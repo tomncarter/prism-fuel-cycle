@@ -23,7 +23,11 @@ back to openmc.lib.run() in this process (direct and flux tallies are the helper
 
 Each beginning-of-step solve's statepoint is saved as openmc_simulation_n{step}.h5 like
 CoupledOperator's, so CR, fission_by_assembly, shuffles and figures read them unchanged; it
-lacks the mesh tallies (power_axial) the fork can't score.
+lacks the mesh tallies (power_axial) the fork can't score.  For those, each beginning-of-step
+GPU solve also gets an axial companion (axial_settings): the same exported 0.15 model with only
+the power_axial tally, run by the `openmc` executable on this container's CPU in the background
+(it overlaps the next GPU solve, CECM's corrector), warm-started from the GPU's fission source,
+and saved as openmc_axial_n{step}.h5 next to it (plot_axial_power.axial_statepoint finds it).
 
 Accuracy (2026-12-15, breakeven_k103, one 700-day cycle, CPU): pure flux mode overstates U238
 capture by 9% (no unresolved-resonance self-shielding); hybrid with fission + (n,gamma) for
@@ -35,6 +39,8 @@ from __future__ import annotations
 import copy
 import os
 import shutil
+import subprocess
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
@@ -58,6 +64,7 @@ FLUX_TALLY_ID = 9_000_001        # tally/filter ids far above the model's own
 RATE_TALLY_ID = 9_000_002
 MAT_FILTER_ID = 9_000_001
 ENERGY_FILTER_ID = 9_000_002
+AXIAL_TALLY = "power_axial"
 
 
 class _InjectedFluxHelper(FluxCollapseHelper):
@@ -87,13 +94,15 @@ class GPUCoupledOperator(CoupledOperator):
     settings are for the CPU fallback).  source_path: where the last solve's fission source is
     kept; a later solve (this operator or a new one on the same core: rod steps, resumes)
     starts from it with warm_inactive inactive batches.  workdir/spool: exported inputs and
-    the gpuq spool.
+    the gpuq spool.  axial_settings: {"particles", "batches", "inactive"} of the CPU axial
+    companion run after each beginning-of-step GPU solve (None: no companion).
     """
 
     def __init__(self, model: openmc.Model, chain_file, *, gpu_settings: dict, spool: Path,
                  workdir: Path, source_path: Optional[Path] = None, warm_inactive: int = 5,
                  energies=None, direct_nuclides=DIRECT_NUCLIDES, direct_reactions=DIRECT_REACTIONS,
-                 timeout_s: float = 4 * 3600, label: str = "", **kwargs):
+                 timeout_s: float = 4 * 3600, label: str = "", axial_settings: Optional[dict] = None,
+                 **kwargs):
         if energies is None:
             from openmc.mgxs import GROUP_STRUCTURES
             energies = GROUP_STRUCTURES[FLUX_GROUPS]
@@ -112,6 +121,9 @@ class GPUCoupledOperator(CoupledOperator):
         self.timeout_s, self.label = timeout_s, label
         self._last_statepoint: Optional[Path] = None   # None: last solve ran on the CPU
         self.backends: list[str] = []
+        self.axial_settings = dict(axial_settings) if axial_settings else None
+        self._axial_pending: Optional[Path] = None     # last GPU solve's inputs, trimmed to power_axial
+        self._axial_running: Optional[tuple] = None    # (Popen, dir, output path, start time, log file)
 
     # ------------------------------------------------------------ inputs
 
@@ -196,6 +208,7 @@ class GPUCoupledOperator(CoupledOperator):
             shutil.rmtree(xml)
         self.model.export_to_xml(directory=str(xml))
         written = self._materials_xml(xml / "materials.xml")
+        self._axial_pending = self._prepare_axial(xml)
         self._tallies_xml(xml / "tallies.xml")
         warm = self.source_path is not None and self.source_path.exists()
         self._settings_xml(xml / "settings.xml", warm)
@@ -206,6 +219,7 @@ class GPUCoupledOperator(CoupledOperator):
                          tallies="cell", statepoint_out=sp_path)
         except GPUUnavailable as e:
             print(f"  WARNING: GPU depletion transport unavailable ({e}); running it on the CPU")
+            self._discard_axial()      # the CPU statepoint has power_axial itself
             return None
         self._inject(sp_path, written)
         kept = self.workdir / "last_statepoint.h5"     # for write_bos_data; the rest is scratch
@@ -254,10 +268,112 @@ class GPUCoupledOperator(CoupledOperator):
         return copy.deepcopy(OperatorResult(keff, rates))
 
     def write_bos_data(self, step):
-        """The beginning-of-step statepoint, as CoupledOperator names it."""
+        """The beginning-of-step statepoint, as CoupledOperator names it (+ its axial companion)."""
         if self._last_statepoint is None:
             return CoupledOperator.write_bos_data(step)
         shutil.copyfile(self._last_statepoint, f"openmc_simulation_n{step}.h5")
+        self._launch_axial(step)
+
+    def finalize(self):
+        self._collect_axial()
+        self._discard_axial()
+        return super().finalize()
+
+    # ------------------------------------------------------------ axial companion
+
+    def _prepare_axial(self, xml: Path) -> Optional[Path]:
+        """Copy the exported 0.15 inputs (current compositions) with only the power_axial tally."""
+        self._discard_axial()
+        if not self.axial_settings:
+            return None
+        root = ET.parse(xml / "tallies.xml").getroot() if (xml / "tallies.xml").exists() else None
+        tally = None if root is None else next(
+            (t for t in root.iter("tally") if t.get("name") == AXIAL_TALLY), None)
+        if tally is None:
+            return None
+        fids = set((tally.findtext("filters") or "").split())
+        filters = [f for f in root.iter("filter") if f.get("id") in fids]
+        mids = {f.findtext("bins").strip() for f in filters if f.get("type") == "mesh"}
+        meshes = [m for m in root.iter("mesh") if m.get("id") in mids]
+        out = self.workdir / "axial_pending"
+        out.mkdir(parents=True)
+        for name in ("geometry.xml", "materials.xml", "settings.xml"):
+            shutil.copyfile(xml / name, out / name)
+        new = ET.Element("tallies")
+        new.extend(meshes + filters + [tally])
+        ET.ElementTree(new).write(out / "tallies.xml", xml_declaration=True, encoding="utf-8")
+        return out
+
+    def _axial_settings_xml(self, path: Path, source: Optional[Path]) -> None:
+        tree = ET.parse(path)
+        s = tree.getroot()
+        a = self.axial_settings
+        inactive = min(self.warm_inactive, a["inactive"]) if source else a["inactive"]
+        batches = a["batches"] - a["inactive"] + inactive
+        for tag, val in (("particles", a["particles"]), ("batches", batches), ("inactive", inactive)):
+            el = s.find(tag)
+            if el is None:
+                el = ET.SubElement(s, tag)
+            el.text = str(val)
+        for el in s.findall("state_point") + s.findall("output"):
+            s.remove(el)
+        ET.SubElement(ET.SubElement(s, "state_point"), "batches").text = str(batches)
+        out = ET.SubElement(s, "output")
+        ET.SubElement(out, "summary").text = "false"
+        ET.SubElement(out, "tallies").text = "false"
+        if source:
+            for src in s.findall("source"):
+                s.remove(src)
+            ET.SubElement(s, "source", type="file", file=str(source))
+        tree.write(path, xml_declaration=True, encoding="utf-8")
+
+    def _launch_axial(self, step: int) -> None:
+        """Start the companion for the solve just written as step `step` (cwd: output dir)."""
+        self._collect_axial()                  # one at a time
+        pending, self._axial_pending = self._axial_pending, None
+        if pending is None:
+            return
+        run = self.workdir / f"axial_n{step:03d}"
+        if run.exists():
+            shutil.rmtree(run)
+        os.replace(pending, run)
+        source = None
+        if self.source_path is not None and self.source_path.exists():
+            source = run / "source.h5"         # the next GPU solve overwrites source_path
+            shutil.copyfile(self.source_path, source)
+        self._axial_settings_xml(run / "settings.xml", source)
+        log = open(run / "openmc.log", "w")
+        proc = subprocess.Popen(["openmc"], cwd=run, stdout=log, stderr=subprocess.STDOUT)
+        self._axial_running = (proc, run, Path.cwd() / f"openmc_axial_n{step}.h5", time.time(), log)
+
+    def _collect_axial(self) -> None:
+        if self._axial_running is None:
+            return
+        proc, run, out, t0, log = self._axial_running
+        self._axial_running = None
+        rc = proc.wait()
+        log.close()
+        sps = sorted(run.glob("statepoint.*.h5"))
+        if rc != 0 or not sps:
+            print(f"  WARNING: axial companion for {out.name} failed (exit {rc}); see {run / 'openmc.log'}")
+            return
+        os.replace(sps[-1], out)
+        shutil.rmtree(run, ignore_errors=True)
+        try:
+            import h5py
+            with h5py.File(out, "r") as h:
+                ran = f"{float(h['runtime/total'][()]):.0f} s"
+        except (OSError, KeyError):
+            ran = "?"
+        print(f"  [cpu] axial companion {out.name}: ran {ran}, ready {time.time() - t0:.0f} s after launch")
+
+    def _discard_axial(self) -> None:
+        if self._axial_pending is not None:
+            shutil.rmtree(self._axial_pending, ignore_errors=True)
+            self._axial_pending = None
+        stale = self.workdir / "axial_pending"
+        if stale.exists():
+            shutil.rmtree(stale, ignore_errors=True)
 
 
 def _text(tag: str, text: str) -> ET.Element:

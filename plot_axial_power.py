@@ -17,7 +17,9 @@ Depletion and cycle runs (openmc_simulation_n*.h5) also get
 The tally is kappa-fission in AXIAL_BINS equal bins over the active height, for
 each Tier-1 zone cell (build_model) or each assembly material
 (build_model_per_assembly), summed here by zone.  Runs made before the tally
-was added have no power_axial and are skipped with a message.
+was added have no power_axial and are skipped with a message.  GPU depletion runs
+(__gpudep) score it in a CPU companion run, openmc_axial_n{i}.h5 beside
+openmc_simulation_n{i}.h5 (axial_statepoint picks it).
 """
 from __future__ import annotations
 
@@ -54,9 +56,21 @@ def _zone(name: str | None) -> str | None:
     return None
 
 
+def axial_statepoint(sp_path: Path) -> Path:
+    """The file holding sp_path's power_axial tally: its GPU-run companion
+    openmc_axial_n{i}.h5 when there is one, else sp_path itself."""
+    sp_path = Path(sp_path)
+    m = SIM_RE.search(sp_path.name)
+    if m:
+        companion = sp_path.with_name(f"openmc_axial_n{m.group(1)}.h5")
+        if companion.exists():
+            return companion
+    return sp_path
+
+
 def axial_by_zone(sp_path: Path) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray]]] | None:
     """Return (z bin edges in cm, {zone: (power, std)}) or None if the tally is absent."""
-    with openmc.StatePoint(str(sp_path)) as sp:
+    with openmc.StatePoint(str(axial_statepoint(sp_path))) as sp:
         try:
             t = sp.get_tally(name="power_axial")
         except LookupError:

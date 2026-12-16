@@ -117,3 +117,84 @@ def test_inject_divides_direct_rates_by_written_density(tmp_path, monkeypatch):
     # row = material; columns = helper order (U238 fission, U238 (n,gamma), Pu239 fission, Pu239 (n,gamma))
     assert got["rates"][0].tolist() == pytest.approx([4.0 / 2, 3.0 / 2, 2.0 / 0.5, 1.0 / 0.5])
     assert got["rates"][1].tolist() == pytest.approx([8.0 / 4, 7.0 / 4, 6.0 / 1, 5.0 / 1])
+
+
+# ------------------------------------------------------------ axial companion
+
+_TALLIES = ('<tallies><mesh id="7"><dimension>1 1 20</dimension></mesh>'
+            '<mesh id="8"><dimension>9 9 6</dimension></mesh>'
+            '<filter id="1" type="material"><bins>10 11</bins></filter>'
+            '<filter id="2" type="mesh"><bins>7</bins></filter>'
+            '<filter id="3" type="surface"><bins>4</bins></filter>'
+            '<tally id="1" name="fission_by_assembly"><filters>1</filters><scores>fission</scores></tally>'
+            '<tally id="2" name="power_axial"><filters>1 2</filters><scores>kappa-fission</scores></tally>'
+            '<tally id="3" name="leakage_axial_top"><filters>3</filters><scores>current</scores></tally>'
+            '</tallies>')
+
+
+def _axial_fake(tmp_path, **kw):
+    f = _fake(tmp_path, workdir=tmp_path / "work", _axial_pending=None, _axial_running=None,
+              axial_settings={"particles": 100_000, "batches": 45, "inactive": 20}, **kw)
+    f._discard_axial = types.MethodType(Op._discard_axial, f)
+    f.workdir.mkdir()
+    return f
+
+
+def _export(tmp_path, tallies=_TALLIES):
+    xml = tmp_path / "xml"
+    xml.mkdir()
+    for name in ("geometry.xml", "materials.xml", "settings.xml"):
+        (xml / name).write_text(f"<{name[:-4]}/>")
+    if tallies:
+        (xml / "tallies.xml").write_text(tallies)
+    return xml
+
+
+def test_prepare_axial_keeps_only_power_axial_and_its_filters(tmp_path):
+    f = _axial_fake(tmp_path)
+    out = Op._prepare_axial(f, _export(tmp_path))
+    assert out == f.workdir / "axial_pending"
+    root = ET.parse(out / "tallies.xml").getroot()
+    assert [t.get("name") for t in root.findall("tally")] == ["power_axial"]
+    assert sorted(x.get("id") for x in root.findall("filter")) == ["1", "2"]
+    assert [m.get("id") for m in root.findall("mesh")] == ["7"]
+    assert all((out / n).exists() for n in ("geometry.xml", "materials.xml", "settings.xml"))
+
+
+def test_prepare_axial_off_or_without_tally(tmp_path):
+    f = _axial_fake(tmp_path)
+    f.axial_settings = None
+    assert Op._prepare_axial(f, _export(tmp_path)) is None
+    (tmp_path / "b").mkdir()
+    f2 = _axial_fake(tmp_path / "b")
+    assert Op._prepare_axial(f2, _export(tmp_path / "b", tallies=None)) is None
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_axial_settings_xml(tmp_path, warm):
+    p = tmp_path / "settings.xml"
+    p.write_text('<settings><particles>5000</particles><batches>60</batches><inactive>20</inactive>'
+                 '<source type="independent"><space type="box"/></source>'
+                 '<output><tallies>true</tallies></output>'
+                 '<state_point><batches>60</batches></state_point></settings>')
+    src = tmp_path / "source.h5" if warm else None
+    Op._axial_settings_xml(_axial_fake(tmp_path), p, src)
+    s = ET.parse(p).getroot()
+    batches = 30 if warm else 45
+    assert s.findtext("particles") == "100000"
+    assert s.findtext("batches") == str(batches) and s.findtext("inactive") == ("5" if warm else "20")
+    assert s.findtext("state_point/batches") == str(batches)
+    assert len(s.findall("output")) == 1 and s.findtext("output/summary") == "false"
+    srcs = s.findall("source")
+    assert len(srcs) == 1 and (srcs[0].get("file") == str(src) if warm else srcs[0].get("type") == "independent")
+
+
+def test_axial_statepoint_prefers_companion(tmp_path):
+    from plot_axial_power import axial_statepoint
+    sp = tmp_path / "openmc_simulation_n3.h5"
+    sp.touch()
+    assert axial_statepoint(sp) == sp
+    (tmp_path / "openmc_axial_n3.h5").touch()
+    assert axial_statepoint(sp) == tmp_path / "openmc_axial_n3.h5"
+    other = tmp_path / "statepoint.100.h5"
+    assert axial_statepoint(other) == other

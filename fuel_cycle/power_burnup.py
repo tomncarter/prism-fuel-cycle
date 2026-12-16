@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 from fuel_cycle.burnup_map import INK, MUTED, SEQ_RAMP, write_tables
+from plot_axial_power import axial_statepoint
 
 # Assembly-type colours: slots 1-4 of the dataviz reference palette (as plot_axial_power.py)
 TYPE_COLOR = {"inner_fuel": "#257de0", "outer_fuel": "#f47230",
@@ -155,7 +156,7 @@ def _axial_share(run: Path, cycle: int, material: str, n_zones: int) -> np.ndarr
         sp_path = d / f"openmc_simulation_n{i}.h5"
         if not sp_path.exists():
             return None
-        with openmc.StatePoint(str(sp_path)) as sp:
+        with openmc.StatePoint(str(axial_statepoint(sp_path))) as sp:
             try:
                 t = sp.get_tally(name="power_axial")
             except LookupError:

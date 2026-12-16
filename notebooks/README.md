@@ -1,40 +1,42 @@
 # notebooks/
 
-Analysis notebooks. All read from `../results/*.parquet` — run `postprocess.py` first.
+Interactive analysis of the runs under `runs/` (plotly charts, ipywidgets selectors). They read
+run directories directly (cycle state, depletion results, statepoints, burnup tables), so they
+cover cycle runs, rod programmes, pin-level and GPU runs without `postprocess.py`.
 
 | Notebook | Contents |
 |----------|----------|
-| `01_criticality.ipynb` | k-eff vs time for each depleted run; reactivity swing |
-| `02_breeding.ipynb` | Blanket capture rates, breeding ratio proxy, NU vs DU comparison |
-| `03_flux_spectra.ipynb` | Energy-binned flux in driver and blanket zones |
-| `04_leakage.ipynb` | Radial and axial leakage fractions, leakage spectra |
-| `05_inventories.ipynb` | Nuclide mass evolution (U-235/238, Pu vector, Am, Np) over depletion |
+| `00_run_catalog.ipynb` | Every run: kind, profile, backends, pins/zones/rods/shuffle, progress, ETA of active cycle runs |
+| `01_timing_and_cost.ipynb` | Hours per cycle split into phases, histories/s per backend and model, search transports, projected hours / kWh / $ per cycle for any profile |
+| `02_cycle_trajectories.ipynb` | BOEC/EOEC k, CR, TRU, reload scale and feed vs cycle across runs; rod bank through each cycle; equilibrium (T7.1) check |
+| `03_gpu_vs_cpu.ipynb` | Two runs of one core side by side: k per step (Δ in pcm and σ), inventory differences at EOC and through the cycle, the Np237 BOC check, all `rrtest_*` pairs |
+| `04_burnup_and_power.ipynb` | Hex core map (burnup, power, FIMA) by cycle, power vs burnup, peak/mean by cycle, axial zone burnup and `power_axial` shapes |
+| `05_inventories.ipynb` | Pu / MA / U / FP masses through a cycle by zone; Pu vector and MA/TRU cycle to cycle |
+| `06_spectra_and_leakage.ipynb` | Driver-fuel spectrum per lethargy BOC vs EOC; radial/axial leakage per source neutron |
+
+Shared code is in `../analysis/` (`runs`, `timing`, `compare`, `maps`, `style`); keep notebook
+cells thin and put reusable loaders there.
+
+## Editing
+
+The notebooks are generated, with outputs cleared, by `_build.py`. Change a notebook there, then
+
+```bash
+./run_openmc.sh python notebooks/_build.py            # rewrite the .ipynb files
+./run_openmc.sh python notebooks/_build.py --execute  # and execute each one as a smoke test
+```
+
+Edits made in JupyterLab are overwritten by the next build, so copy any change worth keeping
+back into `_build.py`.
 
 ## Running
 
-Notebooks run inside the standard Jupyter environment (not inside the OpenMC
-container — they only need `pandas`, `pyarrow`, and `matplotlib`):
+JupyterLab runs permanently on port 8888 (`deploy/prism-jupyter.service`, the `prism-openmc`
+image, repo mounted at `/work`). The image includes plotly and ipywidgets (added 2026-12-16);
+restart the service after rebuilding the image.
 
-```bash
-jupyter lab notebooks/
-```
+Timing data: cycles run after 2026-12-16 write `cycle_NNN/timing.json` (exact phases, every
+search transport); older cycles are estimated from the saved solves' run times and file times.
 
-Or from the container if preferred:
-
-```bash
-./run_openmc.sh bash -c "pip install jupyter -q && jupyter nbconvert --to notebook \
-  --execute notebooks/01_criticality.ipynb --output notebooks/01_criticality.ipynb"
-```
-
-## Data joins
-
-All parquet files share the `run_tag` column (e.g. `"NUint_NUrad"`). Join on
-`run_tag` to correlate k-eff with inventory or tally data. The `metadata.parquet`
-table is the authoritative record of what each `run_tag` represents.
-
-```python
-import pandas as pd
-keff = pd.read_parquet("results/keff.parquet")
-meta = pd.read_parquet("results/metadata.parquet")
-df   = keff.merge(meta[["run_tag","internal_feed","radial_feed"]], on="run_tag")
-```
+The tables from `postprocess.py` (`results/*.parquet`) are still written for the morning
+processing and `article_figures.py`; these notebooks don't need them.

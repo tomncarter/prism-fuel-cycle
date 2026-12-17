@@ -11,7 +11,8 @@ result.json next to it.
     python3 gpuq.py run [--interval 2]      # the worker; permanent: deploy/prism-gpuq.service
     python3 gpuq.py status                  # cards, heartbeat, pending/running jobs
 
-One job per card.  Each GPU container gets its card's render node, the card's NUMA node
+One job per card, unless job.json asks for more ("cards": 2): such a job waits for that many
+free cards (later jobs wait behind it) and runs one MPI rank per card in IMAGE_MPI.  Each GPU container gets its card's render node, the card's NUMA node
 memory and that node's RESERVE_CORES physical cores (the ones run_openmc.sh keeps away from
 CPU jobs), so it can run next to a CPU job on the same node.  Containers run detached
 (gpuq-<job>) and write their exit code into the job directory, so restarting the worker
@@ -38,6 +39,7 @@ from fuel_cycle.gpu_xml import parse_keff  # noqa: E402
 
 HEARTBEAT = ROOT / "queue" / "gpuq_heartbeat.json"
 IMAGE = os.environ.get("GPUQ_IMAGE", "prism-openmc-gpu:intel")
+IMAGE_MPI = os.environ.get("GPUQ_IMAGE_MPI", "prism-openmc-gpu:intel-mpi")
 XS_DIR = "/opt/data/openmc/xs"
 XS_XML = "/xs/endfb-viii.0-hdf5/cross_sections.xml"
 RESERVE_CORES = int(os.environ.get("RESERVE_CORES", "2"))
@@ -96,16 +98,27 @@ def container_name(job: Path) -> str:
     return "gpuq-" + job.name
 
 
-def start(job: Path, card: dict) -> bool:
-    args = ["run", "-d", "--rm", "--name", container_name(job),
-            "--device", card["render"], "--cpuset-cpus", card["cpus"], "--cpuset-mems", str(card["node"]),
+def start(job: Path, use: list[dict]) -> bool:
+    """Run the job on the cards in `use`: plain openmc on one, one MPI rank per card on several."""
+    n = len(use)
+    devices = [a for c in use for a in ("--device", c["render"])]
+    if n == 1:
+        image, cmd = IMAGE, "openmc"
+    else:
+        image = IMAGE_MPI
+        cmd = (f"mpiexec -n {n} -genv I_MPI_PIN_DOMAIN numa -genv ZE_ENABLE_PCI_ID_DEVICE_ORDER 1 "
+               "-genv I_MPI_FABRICS shm openmc-gpu-rank")
+        devices += ["--shm-size", "2g"]
+    args = ["run", "-d", "--rm", "--name", container_name(job), *devices,
+            "--cpuset-cpus", ",".join(c["cpus"] for c in use),
+            "--cpuset-mems", ",".join(str(x) for x in sorted({c["node"] for c in use})),
             "-u", f"{os.getuid()}:{os.getgid()}", "-v", f"{job}:/work", "-w", "/work",
             "-v", f"{XS_DIR}:/xs:ro", "-e", f"OPENMC_CROSS_SECTIONS={XS_XML}",
             "-e", f"OMP_NUM_THREADS={HOST_THREADS}",
-            IMAGE, "sh", "-c", "openmc > openmc.log 2>&1; echo $? > exit_code"]
+            image, "sh", "-c", f"{cmd} > openmc.log 2>&1; echo $? > exit_code"]
     r = _docker(args)
     if r.returncode != 0:
-        log(f"start {job.name} on {card['pci']} failed: {r.stderr.strip()[:300]}")
+        log(f"start {job.name} on {_names(use)} failed: {r.stderr.strip()[:300]}")
     return r.returncode == 0
 
 
@@ -117,13 +130,26 @@ def jobs() -> list[Path]:
     return sorted(js, key=lambda j: (j / "job.json").stat().st_mtime)
 
 
-def _claim(job: Path, card: dict) -> bool:
+def _names(use: list[dict]) -> str:
+    return "+".join(c["pci"] for c in use)
+
+
+def _cards_wanted(job: Path, available: int) -> int:
+    """Cards the job asks for, capped at what this host has."""
+    try:
+        n = int(json.loads((job / "job.json").read_text()).get("cards", 1))
+    except (OSError, ValueError, TypeError):
+        n = 1
+    return max(1, min(n, available))
+
+
+def _claim(job: Path, use: list[dict]) -> bool:
     try:
         fd = os.open(job / "claim", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     except FileExistsError:
         return False
     with os.fdopen(fd, "w") as f:
-        json.dump({"card": card["pci"], "time": time.time()}, f)
+        json.dump({"card": _names(use), "time": time.time()}, f)
     return True
 
 
@@ -172,7 +198,8 @@ def step(cs: list[dict], first: bool = False) -> dict:
             if (job / "cancel").exists():
                 _docker(["stop", "-t", "10", name])
                 log(f"cancel {job.name}")
-            busy[json.loads((job / "claim").read_text())["card"]] = job.name
+            for pci in json.loads((job / "claim").read_text())["card"].split("+"):
+                busy[pci] = job.name
         elif first or time.time() - (job / "claim").stat().st_mtime > 120:
             (job / "claim").unlink(missing_ok=True)      # crashed before/without exit code
             log(f"requeue {job.name} (claimed, but no container and no exit code)")
@@ -182,12 +209,13 @@ def step(cs: list[dict], first: bool = False) -> dict:
             _write_result(job, dict(k=None, k_sd=None, exit=-2, card=None, rates={}))
             continue
         free = [c for c in cs if c["pci"] not in busy]
-        if not free:
-            break
-        card = free[0]
-        if _claim(job, card) and start(job, card):
-            busy[card["pci"]] = job.name
-            log(f"start {job.parent.parent.name}/{job.name} on {card['pci']} (node {card['node']})")
+        want = _cards_wanted(job, len(cs))
+        if len(free) < want:
+            break                  # strict order, or one-card jobs would starve a two-card one
+        use = free[:want]
+        if _claim(job, use) and start(job, use):
+            busy.update({c["pci"]: job.name for c in use})
+            log(f"start {job.parent.parent.name}/{job.name} on {_names(use)}")
         elif (job / "claim").exists():
             (job / "claim").unlink(missing_ok=True)
     return busy

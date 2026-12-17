@@ -1,13 +1,18 @@
 """Writes the analysis notebooks (outputs cleared).  Edit here, then:
 
     ./run_openmc.sh python notebooks/_build.py            # rewrite notebooks/*.ipynb
-    ./run_openmc.sh python notebooks/_build.py --execute  # and run each one (smoke test)
+    ./run_openmc.sh python notebooks/_build.py --execute  # and replay each one (smoke test)
 
-Shared code lives in analysis/ (runs, timing, compare, maps, style); keep notebook cells thin.
+--execute replays the cells in-process: every cell runs, each w.interact callback is called once
+with its widgets' default values, every figure is serialized (to_json) and every displayed
+Styler/DataFrame rendered to HTML.  It does not use nbconvert: nbclient 0.11 waits out its full
+cell timeout whenever an ipywidgets Output (w.interact) carries a large plotly figure (hex maps;
+the kernel itself goes idle at once, so JupyterLab is unaffected), i.e. 20 min per such cell.
+
+Shared code lives in analysis/ (runs, timing, compare, maps, style, pins); keep notebook cells thin.
 """
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -834,6 +839,239 @@ else:
 """),
 ]
 
+# --------------------------------------------------------------------------- 07
+NOTEBOOKS["07_pin_level_runs.ipynb"] = [
+("md", """
+# 07 — Pin-level runs
+
+Every Tier-3 cycle run with pin-level bundles (`__pins`, usually with 5 axial zones `__z5`),
+next to its **smeared twin**: the single-material-per-assembly run of the same loadout
+(same rods and shuffle when one exists).
+
+* **Search bias**: pin runs search on a smeared copy of the core and take the measured
+  pin − smeared k difference (mean of the last 3 cycles) off the reload target.
+* **Pin vs smeared**: k, CR, reload scale and TRU through the cycles.  The twins usually ran
+  the `cycle` profile and the pin runs `burnup`, so their k scatter differs.
+* **Axial zones**: burnup shape, axial peaking per assembly (core map), and where nuclides
+  are made and burned along the height.
+* **Cost**: hours per cycle, pin vs smeared.
+"""),
+("code", SETUP + "\nfrom analysis import pins"),
+("code", """
+pr = pins.pin_runs()
+pr["mean_cycle_h"] = [timing.cycle_wall(r)["hours"].median() if not timing.cycle_wall(r).empty else np.nan
+                      for r in pr["run"]]
+pr["twin_cycle_h"] = [timing.cycle_wall(t)["hours"].median() if isinstance(t, str) and not timing.cycle_wall(t).empty
+                      else np.nan for t in pr["smeared_twin"]]
+show_cols = ["run", "profile", "axial_zones", "rods", "shuffle", "depletion_backend", "search_backend",
+             "cycles_done", "cycles_target", "active", "mean_cycle_h", "smeared_twin", "twin_cycle_h"]
+pr[show_cols].style.format({"mean_cycle_h": "{:.1f}", "twin_cycle_h": "{:.1f}"}, na_rep="").hide(axis="index")
+"""),
+("md", """
+## Pin − smeared search bias, all pin runs
+Dots: measured bias each cycle (pin BOEC k − the smeared search's prediction of it; error bar
+= the pin k's σ only).  Dashed: the bias the runner applied to the next reload search.  The
+2026-12-04 BOC measurement was +150 pcm (UNF) and +250 pcm (breeder), ±100 pcm.  A bias
+that keeps growing means the smeared model drifts from the pin model as the fuel burns.
+"""),
+("code", """
+bias = pd.concat([pins.search_bias(r) for r in pr["run"]], ignore_index=True)
+bias = bias.dropna(subset=["bias_pcm"])
+colors = style.series_colors(pr["run"])
+fig = go.Figure()
+for r, s in bias.groupby("run"):
+    c = colors[r]
+    short = r.replace("__cycles", "").replace("__burnup", "")
+    fig.add_scatter(x=s["cycle"], y=s["bias_pcm"], mode="markers", name=short, legendgroup=r,
+                    marker=dict(color=c, size=9, line=dict(width=1.5, color=style.SURFACE)),
+                    error_y=dict(type="data", array=s["unc_pcm"], color=c, thickness=1.2, width=4),
+                    customdata=np.stack([s["boec_keff"], s["smeared_prediction"], s["source"]], axis=1),
+                    hovertemplate=short + "<br>cycle %{x}: %{y:+.0f} pcm<br>pin BOEC k %{customdata[0]:.5f}"
+                                  "<br>smeared prediction %{customdata[1]:.5f}<br>(%{customdata[2]})<extra></extra>")
+    fig.add_scatter(x=s["cycle"] + 1, y=s["applied_next_pcm"], mode="lines", legendgroup=r, showlegend=False,
+                    line=dict(color=c, dash="dash", width=2),
+                    hovertemplate="applied to the cycle %{x} search: %{y:+.0f} pcm<extra></extra>")
+fig.add_hline(0, line=dict(color=style.MUTED, width=1))
+fig.update_layout(title="Pin − smeared k bias by cycle (dashed: bias applied to the next search)",
+                  xaxis=dict(title="cycle", dtick=1), yaxis_title="pcm", height=480)
+style.legend_below(fig, y=-0.22)
+fig.show()
+bias.round({"boec_keff": 5, "smeared_prediction": 5, "bias_pcm": 0, "unc_pcm": 0, "applied_next_pcm": 0})
+"""),
+("md", "## One run in detail\nPick a pin run (and, if you like, a different smeared run to compare with); re-run the cells below after changing."),
+("code", """
+with_cycles = pr[pr["cycles_done"].fillna(0) > 0].sort_values("cycles_done", ascending=False)
+run_w = w.Dropdown(options=list(with_cycles["run"]) or list(pr["run"]), layout=w.Layout(width="90%"), description="pin run")
+smeared_opts = sorted(r for r in runs.list_runs(kinds=("cycle",)).query("~pins")["run"])
+twin0 = with_cycles["smeared_twin"].iloc[0] if not with_cycles.empty else None
+twin_w = w.Dropdown(options=["(none)"] + smeared_opts, value=twin0 if twin0 in smeared_opts else "(none)",
+                    layout=w.Layout(width="90%"), description="smeared")
+def _follow(ch):
+    t = pr.set_index("run")["smeared_twin"].get(ch["new"])
+    twin_w.value = t if t in smeared_opts else "(none)"
+run_w.observe(_follow, names="value")
+display(run_w, twin_w)
+"""),
+("code", """
+RUN, TWIN = run_w.value, (None if twin_w.value == "(none)" else twin_w.value)
+rec = runs.cycle_records(RUN)
+n_pin = int(rec["cycle"].max()) + 1 if not rec.empty else 0
+LAST = n_pin - 1                      # last finished cycle; later ones are still running
+print(f"{RUN}: {n_pin} cycles finished" + (f"; smeared twin {TWIN}" if TWIN else "; no smeared twin"))
+"""),
+("md", """
+### Pin vs smeared through the cycles
+The twin is cut at the pin run's last cycle.  Hover for σ.
+"""),
+("code", """
+METRICS = [("boec_keff", "BOEC k"), ("eoec_keff", "EOEC k"), ("conversion_ratio", "conversion ratio"),
+           ("reload_scale", "reload scale"), ("tru_mass_kg", "core TRU (kg)"), ("ma_tru_frac", "MA / TRU")]
+prof = lambda r: runs.config(r).get("profile") or runs._profile_from_name(r) or "?"
+series = [(f"pin-level ({prof(RUN)})", RUN, style.CATEGORICAL[0])] + \
+         ([(f"smeared ({prof(TWIN)})", TWIN, style.CATEGORICAL[1])] if TWIN else [])
+fig = make_subplots(rows=2, cols=3, subplot_titles=[t for _, t in METRICS], vertical_spacing=0.16)
+for k, (col, title) in enumerate(METRICS):
+    rr, cc = divmod(k, 3)
+    for label, r, color in series:
+        d = runs.cycle_records(r)
+        if d.empty or col not in d:
+            continue
+        d = d[d["cycle"] < max(n_pin, 1)]
+        unc = d.get(col + "_unc")
+        fig.add_scatter(x=d["cycle"], y=d[col], mode="lines+markers", name=label, legendgroup=label,
+                        showlegend=(k == 0), line=dict(color=color), marker=dict(color=color, size=8),
+                        error_y=dict(type="data", array=unc, color=color, thickness=1, width=3) if unc is not None else None,
+                        hovertemplate=f"{label} cycle %{{x}}: %{{y:.5g}}<extra></extra>", row=rr + 1, col=cc + 1)
+fig.update_xaxes(title_text="cycle", dtick=1, row=2)
+fig.update_layout(height=640, title=f"{RUN.split('__')[0]}: pin-level vs smeared")
+style.legend_below(fig, y=-0.14)
+fig.show()
+"""),
+("md", """
+### Axial burnup shape
+Each zone's burnup this cycle ÷ its assembly's mean (zone 0 = bottom), drivers only.  Line =
+mean over the zone type's assemblies, band = min–max.
+"""),
+("code", """
+zb = pins.zone_burnup(RUN)
+ZONE_TYPES = [z for z in ("inner_fuel", "outer_fuel") if not zb.empty and z in set(zb["assembly_type"])]
+
+def shape(cycle):
+    d = zb[zb["cycle"] == cycle]
+    fig = go.Figure()
+    for z in ZONE_TYPES:
+        g = d[d["assembly_type"] == z].groupby("zone")["axial_factor"].agg(["mean", "min", "max"]).reset_index()
+        c = style.ZONE_COLOR[z]
+        fig.add_scatter(x=np.r_[g["min"], g["max"][::-1]], y=np.r_[g["zone"], g["zone"][::-1]], fill="toself", mode="lines",
+                        fillcolor=c, opacity=0.18, line=dict(width=0), hoverinfo="skip", showlegend=False)
+        fig.add_scatter(x=g["mean"], y=g["zone"], mode="lines+markers", name=z, line=dict(color=c),
+                        marker=dict(color=c, size=9), customdata=np.stack([g["min"], g["max"]], axis=1),
+                        hovertemplate=z + " zone %{y}: ×%{x:.3f} (min %{customdata[0]:.3f}, max %{customdata[1]:.3f})<extra></extra>")
+    fig.add_vline(1.0, line=dict(color=style.MUTED, dash="dot", width=1))
+    fig.update_layout(title=f"cycle {cycle}: axial burnup shape (cycle burnup / assembly mean)",
+                      xaxis_title="zone burnup / assembly mean", yaxis=dict(title="axial zone (0 = bottom)", dtick=1),
+                      height=460)
+    fig.show()
+
+if zb.empty:
+    print("no burnup_zones.parquet: run fuel_cycle.burnup_map on this run (or wait for the 06:00 post-processing)")
+else:
+    w.interact(shape, cycle=w.IntSlider(min=int(zb["cycle"].min()), max=int(zb["cycle"].max()),
+                                        value=min(max(LAST, 0), int(zb["cycle"].max()))));
+"""),
+("md", """
+### Axial peaking and local burnup
+Peak-zone burnup ÷ assembly mean (cumulative, so it includes earlier cycles).  The local peak,
+not the assembly mean, is what a fuel burnup limit applies to.  Map: hover for the assembly,
+outlined = discharged after this cycle.
+"""),
+("code", """
+ap = pins.axial_peaking(RUN)
+
+def peaking(cycle):
+    d = ap[ap["cycle"] == cycle]
+    maps.hex_map(d, "axial_peaking", "peak zone / mean", vmin=1.0, vmax=float(ap["axial_peaking"].max()),
+                 title=f"cycle {cycle}: axial peaking factor (cumulative burnup)").show()
+
+if not ap.empty:
+    w.interact(peaking, cycle=w.IntSlider(min=int(ap["cycle"].min()), max=int(ap["cycle"].max()),
+                                          value=min(max(LAST, 0), int(ap["cycle"].max()))));
+"""),
+("code", """
+if not ap.empty:
+    fin = ap[ap["cycle"] <= LAST]                 # finished cycles only
+    g = fin.groupby("cycle").agg(peak_assembly_mean=("mean_bu", "max"), peak_local=("peak_bu", "max"),
+                                mean_peaking=("axial_peaking", "mean"), max_peaking=("axial_peaking", "max"))
+    dis = fin[fin["discharged"].astype(bool)].groupby("cycle").agg(discharge_mean=("mean_bu", "mean"),
+                                                                    discharge_peak_local=("peak_bu", "max"))
+    g = g.join(dis)
+    fig = go.Figure()
+    for col, name, c in (("peak_assembly_mean", "highest assembly mean", style.CATEGORICAL[0]),
+                         ("peak_local", "highest zone (local peak)", style.CATEGORICAL[1]),
+                         ("discharge_mean", "mean of discharged assemblies", style.CATEGORICAL[2])):
+        fig.add_scatter(x=g.index, y=g[col], mode="lines+markers", name=name, line=dict(color=c), marker=dict(color=c, size=8),
+                        hovertemplate=name + " cycle %{x}: %{y:.1f} MWd/kg<extra></extra>")
+    fig.update_layout(title="Driver burnup at the end of each cycle", xaxis=dict(title="cycle", dtick=1),
+                      yaxis_title="MWd/kg HM", height=460)
+    style.legend_below(fig, y=-0.22)
+    fig.show()
+    display(g.round(3))
+"""),
+("md", """
+### Where nuclides are made and burned along the height
+Driver inventory of each axial zone through one cycle, as % change from that zone's BOC
+(the slider includes the cycle in progress).
+"""),
+("code", """
+NUCS = ["Pu239", "Pu240", "Pu241", "U235", "U238", "Np237", "Am241", "Cm244", "Cs137"]
+done_cycles = sorted(c for c, _ in runs.results_files(RUN) if c is not None)
+RAMP = style.SEQ_BLUE[2::2]
+
+def axial_inv(cycle, nuclide):
+    a = pins.axial_inventory(RUN, [nuclide], cycle)
+    if a.empty:
+        print("no results for this cycle yet"); return
+    fig = go.Figure()
+    zs = sorted(a["zone"].unique())
+    for i, z in enumerate(zs):
+        s = a[a["zone"] == z].sort_values("step")
+        pct = 100 * (s["kg"] / s["kg"].iloc[0] - 1)
+        c = RAMP[round(i * (len(RAMP) - 1) / max(len(zs) - 1, 1))]
+        label = f"zone {z}" + (" (bottom)" if z == zs[0] else " (top)" if z == zs[-1] else "")
+        fig.add_scatter(x=s["time_days"], y=pct, mode="lines+markers", name=label, line=dict(color=c), marker=dict(color=c),
+                        customdata=s["kg"], hovertemplate=label + "<br>day %{x:.0f}: %{y:+.2f}% (%{customdata:.2f} kg)<extra></extra>")
+    fig.add_hline(0, line=dict(color=style.MUTED, width=1))
+    fig.update_layout(title=f"cycle {cycle}: {nuclide} by axial zone, change from BOC", xaxis_title="days into cycle",
+                      yaxis_title="% change from BOC", height=460)
+    style.legend_below(fig, y=-0.22)
+    fig.show()
+
+if done_cycles:
+    w.interact(axial_inv, cycle=w.SelectionSlider(options=done_cycles, value=max([c for c in done_cycles if c <= LAST] or done_cycles[-1:])),
+               nuclide=w.Dropdown(options=NUCS, value="Pu239"));
+"""),
+("md", """
+### Cost: hours per cycle, pin vs smeared
+From `timing.json` where the run has it, otherwise estimated (01_timing_and_cost);
+cycles where the run was paused or resumed are left out.  The legend shows each run's profile:
+the smeared twins mostly ran `cycle`, so part of the gap is statistics, not geometry.
+"""),
+("code", """
+fig = go.Figure()
+for label, r, color in series:
+    cw = timing.cycle_wall(r)
+    if cw.empty:
+        continue
+    cw = cw[cw["cycle"] < max(n_pin, 1)]
+    fig.add_bar(x=cw["cycle"], y=cw["hours"], name=label, marker_color=color,
+                customdata=cw["source"], hovertemplate=label + " cycle %{x}: %{y:.1f} h (%{customdata})<extra></extra>")
+fig.update_layout(barmode="group", bargap=0.3, bargroupgap=0.08, title="Wall hours per cycle",
+                  xaxis=dict(title="cycle", dtick=1), yaxis_title="hours", height=440)
+style.legend_below(fig, y=-0.22)
+fig.show()
+"""),
+]
+
 
 def main(execute: bool) -> None:
     for old in ("01_criticality.ipynb", "02_breeding.ipynb", "03_flux_spectra.ipynb", "04_leakage.ipynb",
@@ -845,16 +1083,72 @@ def main(execute: bool) -> None:
         nbf.write(nb(cells), HERE / name)
         print("wrote", name)
     if execute:
-        out = Path("/tmp/nb_exec")
-        out.mkdir(exist_ok=True)
-        for name in NOTEBOOKS:
-            r = subprocess.run([sys.executable, "-m", "jupyter", "nbconvert", "--to", "notebook", "--execute",
-                                "--ExecutePreprocessor.timeout=1200", "--output-dir", str(out), str(HERE / name)],
-                               capture_output=True, text=True, cwd=HERE)
-            print(("OK  " if r.returncode == 0 else "FAIL") + " " + name)
-            if r.returncode:
-                print(r.stderr[-3000:])
+        failed = [name for name in NOTEBOOKS if not replay(name)]
+        print("all notebooks OK" if not failed else f"FAILED: {', '.join(failed)}")
+        sys.exit(1 if failed else 0)
 
+
+def replay(name: str) -> bool:
+    """Run one notebook's code cells in-process (see the module docstring).  True if all pass."""
+    import os
+    import time
+    import traceback
+    import IPython.display as ipd
+    import ipywidgets as w
+    import plotly.basedatatypes as bdt
+
+    figs = [0]
+
+    def show(fig, *a, **k):
+        fig.to_json()
+        figs[0] += 1
+
+    def display(*objs, **k):
+        for o in objs:
+            if hasattr(o, "to_html"):
+                o.to_html()
+
+    def default(v):           # what w.interact would start the widget at
+        if hasattr(v, "value"):
+            return v.value
+        if isinstance(v, dict):
+            return next(iter(v.values()))
+        if isinstance(v, (list, tuple)) and v and not isinstance(v[0], (int, float)):
+            return v[0][1] if isinstance(v[0], tuple) else v[0]
+        if isinstance(v, tuple) and len(v) in (2, 3):     # (min, max[, step]) slider
+            return type(v[0])((v[0] + v[1]) / 2) if isinstance(v[0], int) else (v[0] + v[1]) / 2
+        return v
+
+    def interact(f, **kw):
+        f(**{k: default(v) for k, v in kw.items()})
+
+    saved = (bdt.BaseFigure.show, ipd.display, w.interact)
+    bdt.BaseFigure.show, ipd.display, w.interact = show, display, interact
+    cwd = os.getcwd()
+    os.chdir(HERE)
+    ns: dict = {}
+    t0 = time.time()
+    try:
+        for i, cell in enumerate(nb(NOTEBOOKS[name]).cells):
+            if cell.cell_type != "code":
+                continue
+            try:
+                exec(compile(cell.source, f"{name}[cell {i}]", "exec"), ns)
+                last = cell.source.strip().splitlines()[-1] if cell.source.strip() else ""
+                if last and not last.startswith((" ", "#")) and not last.rstrip().endswith(";"):
+                    try:      # the cell's last expression is what the notebook displays
+                        display(eval(compile(last, f"{name}[cell {i}]", "eval"), ns))
+                    except SyntaxError:
+                        pass
+            except Exception:
+                print(f"FAIL {name} cell {i}")
+                traceback.print_exc(limit=4)
+                return False
+    finally:
+        bdt.BaseFigure.show, ipd.display, w.interact = saved
+        os.chdir(cwd)
+    print(f"OK   {name}  ({figs[0]} figures, {time.time() - t0:.0f} s)")
+    return True
 
 if __name__ == "__main__":
     main("--execute" in sys.argv)

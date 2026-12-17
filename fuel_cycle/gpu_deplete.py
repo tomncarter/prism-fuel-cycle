@@ -37,6 +37,7 @@ capture by 9% (no unresolved-resonance self-shielding); hybrid with fission + (n
 from __future__ import annotations
 
 import copy
+import multiprocessing as mp
 import os
 import shutil
 import subprocess
@@ -49,6 +50,7 @@ import numpy as np
 import openmc
 import openmc.lib
 from openmc.deplete import CoupledOperator
+from openmc.deplete import abc as _abc, pool as _pool
 from openmc.deplete.abc import OperatorResult
 from openmc.deplete.helpers import FluxCollapseHelper
 from uncertainties import ufloat
@@ -67,9 +69,77 @@ ENERGY_FILTER_ID = 9_000_002
 AXIAL_TALLY = "power_axial"
 
 
+def _workers() -> int:
+    return len(os.sched_getaffinity(0))
+
+
+# ---------------------------------------------------------------- flux collapse
+
+_COLLAPSE: dict = {}        # (nuclides, MTs, temperature, groups) -> (n_nuc, n_rx, n_grp) matrix
+_BUILD: tuple = ()          # what _collapse_row needs, inherited by the forked workers
+
+
+def _collapse_row(name: str) -> np.ndarray:
+    """One nuclide's group-averaged cross sections, (n_rx, n_grp)."""
+    mts, temp, energies = _BUILD
+    nuc, n_grp = openmc.lib.nuclides[name], len(energies) - 1
+    ones, one = np.ones(n_grp), np.ones(1)
+    out = np.zeros((len(mts), n_grp))
+    for j, mt in enumerate(mts):
+        if nuc.collapse_rate(mt, temp, energies, ones) != 0.0:
+            for g in range(n_grp):
+                out[j, g] = nuc.collapse_rate(mt, temp, energies[g:g + 2], one)
+    return out
+
+
+def collapse_matrix(nuclides, mts, temp: float, energies: np.ndarray) -> np.ndarray:
+    """
+    Group-averaged cross sections W[nuclide, reaction, group] with rate = W @ flux: OpenMC's
+    collapse_rate is linear in the flux, so one set serves every material and every step.  Built
+    once per process and temperature, on all cores (2026-12-16, 553 nuclides x 1968 groups: 6 s,
+    equal to collapse_rate within 3e-14; calling that for 960 materials took 110 s per solve).
+    """
+    global _BUILD
+    key = (tuple(nuclides), tuple(mts), float(temp), energies.tobytes())
+    if key not in _COLLAPSE:
+        _BUILD = (list(mts), float(temp), energies)
+        with mp.get_context("fork").Pool(_workers()) as pool:
+            _COLLAPSE[key] = np.array(pool.map(_collapse_row, list(nuclides), chunksize=2))
+    return _COLLAPSE[key]
+
+
+# ---------------------------------------------------------------- Bateman solves
+
+_BATEMAN: tuple = ()        # what _bateman needs, inherited by the forked workers
+
+
+def _bateman(i: int) -> np.ndarray:
+    func, chain, n, rates, yields, dt = _BATEMAN
+    fy = yields[0] if len(yields) == 1 else yields[i]
+    return func(chain.form_matrix(rates[i], fy), n[i], dt)
+
+
+def parallel_deplete(func, chain, n, rates, dt, current_timestep=None, matrix_func=None,
+                     transfer_rates=None, external_source_rates=None, *matrix_args):
+    """openmc.deplete.pool.deplete with the depletion matrices formed in the workers too (it
+    forms them one by one in the parent, then pickles them to the workers)."""
+    global _BATEMAN
+    if (matrix_func is not None or transfer_rates is not None or external_source_rates is not None
+            or len(chain.fission_yields) not in (1, len(n))):
+        return _pool.deplete(func, chain, n, rates, dt, current_timestep, matrix_func,
+                             transfer_rates, external_source_rates, *matrix_args)
+    _BATEMAN = (func, chain, n, rates, chain.fission_yields, dt)
+    try:
+        with mp.get_context("fork").Pool(_workers()) as pool:
+            return pool.map(_bateman, range(len(n)), chunksize=4)
+    finally:
+        _BATEMAN = ()
+
+
 class _InjectedFluxHelper(FluxCollapseHelper):
-    """FluxCollapseHelper whose tally means can be set from outside (a GPU statepoint).
-    With nothing injected it reads openmc.lib's tallies as usual (CPU fallback)."""
+    """FluxCollapseHelper whose tally means can be set from outside (a GPU statepoint), and
+    that collapses with collapse_matrix.  With nothing injected it reads openmc.lib's tallies
+    as usual (CPU fallback)."""
 
     _inj_flux: Optional[np.ndarray] = None
     _inj_rates: Optional[np.ndarray] = None
@@ -86,6 +156,26 @@ class _InjectedFluxHelper(FluxCollapseHelper):
         return self._inj_rates if self._inj_rates is not None else super().rate_tally_means
 
 
+    def get_material_rates(self, mat_index, nuc_index, react_index):
+        energies = np.asarray(self._energies, dtype=float)
+        n_mat, names = len(self._materials), list(self.nuclides)
+        w = collapse_matrix(names, self._mts, self._materials[mat_index].temperature, energies)
+        flux = self.flux_tally_means.reshape(n_mat, len(energies) - 1)[mat_index]
+        rates = (w.reshape(-1, w.shape[2]) @ flux).reshape(w.shape[:2])
+        if self._reactions_direct:
+            direct = list(self._rate_tally.nuclides)
+            tallied = self.rate_tally_means[mat_index].reshape(len(direct), len(self._reactions_direct))
+            row = {n: a for a, n in enumerate(names)}
+            for b, rx in enumerate(self._reactions_direct):
+                if rx in self._scores:
+                    for a, nuc in enumerate(direct):
+                        if nuc in row:
+                            rates[row[nuc], self._scores.index(rx)] = tallied[a, b]
+        self._results_cache.fill(0.0)
+        self._results_cache[np.ix_(list(nuc_index), list(react_index))] = rates
+        return self._results_cache
+
+
 class GPUCoupledOperator(CoupledOperator):
     """
     CoupledOperator (hybrid flux mode) whose transport runs on the GPU worker.
@@ -94,7 +184,7 @@ class GPUCoupledOperator(CoupledOperator):
     settings are for the CPU fallback).  source_path: where the last solve's fission source is
     kept; a later solve (this operator or a new one on the same core: rod steps, resumes)
     starts from it with warm_inactive inactive batches.  workdir/spool: exported inputs and
-    the gpuq spool.  axial_settings: {"particles", "batches", "inactive"} of the CPU axial
+    the gpuq spool.  cards: GPUs per solve.  axial_settings: {"particles", "batches", "inactive"} of the CPU axial
     companion run after each beginning-of-step GPU solve (None: no companion).
     """
 
@@ -102,7 +192,7 @@ class GPUCoupledOperator(CoupledOperator):
                  workdir: Path, source_path: Optional[Path] = None, warm_inactive: int = 5,
                  energies=None, direct_nuclides=DIRECT_NUCLIDES, direct_reactions=DIRECT_REACTIONS,
                  timeout_s: float = 4 * 3600, label: str = "", axial_settings: Optional[dict] = None,
-                 **kwargs):
+                 cards: int = 1, **kwargs):
         if energies is None:
             from openmc.mgxs import GROUP_STRUCTURES
             energies = GROUP_STRUCTURES[FLUX_GROUPS]
@@ -110,6 +200,7 @@ class GPUCoupledOperator(CoupledOperator):
                       reaction_rate_opts={"energies": list(energies), "nuclides": list(direct_nuclides),
                                           "reactions": list(direct_reactions)})
         super().__init__(model, chain_file, **kwargs)
+        _abc.deplete = parallel_deplete      # what the integrators call
         self._rate_helper.__class__ = _InjectedFluxHelper    # same state, injectable means
         self._energies = np.asarray(energies, dtype=float)
         self._direct_nuclides = list(direct_nuclides)
@@ -118,7 +209,7 @@ class GPUCoupledOperator(CoupledOperator):
         self.spool, self.workdir = Path(spool).resolve(), Path(workdir).resolve()
         self.source_path = Path(source_path).resolve() if source_path else None
         self.warm_inactive = warm_inactive
-        self.timeout_s, self.label = timeout_s, label
+        self.timeout_s, self.label, self.cards = timeout_s, label, cards
         self._last_statepoint: Optional[Path] = None   # None: last solve ran on the CPU
         self.backends: list[str] = []
         self.axial_settings = dict(axial_settings) if axial_settings else None
@@ -216,7 +307,7 @@ class GPUCoupledOperator(CoupledOperator):
         try:
             res = submit(xml, self.spool, source=self.source_path if warm else None,
                          source_out=self.source_path, timeout_s=self.timeout_s, label=self.label,
-                         tallies="cell", statepoint_out=sp_path)
+                         tallies="cell", statepoint_out=sp_path, cards=self.cards)
         except GPUUnavailable as e:
             print(f"  WARNING: GPU depletion transport unavailable ({e}); running it on the CPU")
             self._discard_axial()      # the CPU statepoint has power_axial itself
@@ -262,7 +353,9 @@ class GPUCoupledOperator(CoupledOperator):
             self.backends.append("cpu")
             return super().__call__(vec, source_rate)   # openmc.lib.run(), helper reads its tallies
         keff, self._last_statepoint = solved
+        t0 = time.time()
         rates = self._calculate_reaction_rates(source_rate)
+        print(f"  [cpu] reaction rates collapsed in {time.time() - t0:.1f} s")
         self._rate_helper.inject(None, None)
         self._n_calls += 1
         return copy.deepcopy(OperatorResult(keff, rates))

@@ -123,10 +123,12 @@ def cycle_breakdown(run) -> pd.DataFrame:
         # estimate: finished cycles only (reload_search.json or the next cycle exists)
         dep = d / "depletion_results.h5"
         done = (d / "reload_search.json").exists() or (d.parent / f"cycle_{cyc + 1:03d}").exists()
-        start_f = d / "positions.json"
-        if not done or not start_f.exists() or not dep.exists():
+        # cycle start: positions.json (since 2026-12-04), else the first exported model XML
+        starts = [f for f in (d / "positions.json", d / "geometry.xml", d / "materials.xml", d / "settings.xml")
+                  if f.exists()]
+        if not done or not starts or not dep.exists():
             continue
-        start = start_f.stat().st_mtime
+        start = (starts[0] if starts[0].name == "positions.json" else min(starts, key=lambda f: f.stat().st_mtime)).stat().st_mtime
         dep_end = dep.stat().st_mtime
         nxt = d.parent / f"cycle_{cyc + 1:03d}" / "positions.json"
         rs = d / "reload_search.json"

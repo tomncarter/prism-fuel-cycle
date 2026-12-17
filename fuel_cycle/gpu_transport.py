@@ -143,13 +143,14 @@ def prepare_job(xml_dir: Path, job_dir: Path, source: Optional[Path], write_sour
 
 def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out: Optional[Path] = None,
            timeout_s: float = 6 * 3600, poll_s: float = 2.0, label: str = "",
-           tallies: str = "none", statepoint_out: Optional[Path] = None) -> dict:
+           tallies: str = "none", statepoint_out: Optional[Path] = None, cards: int = 1) -> dict:
     """
     Run the exported model in xml_dir on a GPU; block until done.  Returns result.json
     (k, k_sd, card, ...).  With source_out, the final fission source is written there in 0.15
     format (result["source"] = True) when the fork produced one.  tallies="cell" keeps the
     tallies the fork scores correctly; statepoint_out then receives the statepoint, made
-    readable by OpenMC 0.15 (statepoint_to_v015).
+    readable by OpenMC 0.15 (statepoint_to_v015).  cards: GPUs to split the transport over
+    (one MPI rank each; gpuq.py caps it at what the host has).
     """
     root = repo_root()
     if not worker_alive(root):
@@ -160,7 +161,7 @@ def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out
     for d in (spool, job):
         os.chmod(d, 0o777)
     tmp = job / "job.json.tmp"
-    tmp.write_text(json.dumps({"created": time.time(), "label": label, "pid": os.getpid()}))
+    tmp.write_text(json.dumps({"created": time.time(), "label": label, "pid": os.getpid(), "cards": cards}))
     os.replace(tmp, job / "job.json")
 
     t0 = time.time()

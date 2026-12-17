@@ -180,6 +180,7 @@ class CycleRunnerConfig:
     search_backend: str = "cpu"
     gpu_search_profile: str = "gpu_search"
     gpu_timeout_s: float = 4 * 3600
+    gpu_cards: int = 1                  # GPUs per transport (searches and depletion solves)
 
     # Depletion reaction rates: "direct" (tallied per nuclide/reaction, OpenMC default) or "flux"
     # (multigroup flux per material in flux_groups, collapsed with the pointwise XS on the CPU;
@@ -535,6 +536,7 @@ class CycleRunner:
             "warm_inactive": cfg.warm_inactive,
             "search_backend": cfg.search_backend,
             "gpu_search_profile": cfg.gpu_search_profile,
+            "gpu_cards": cfg.gpu_cards,
             "reaction_rate_mode": cfg.reaction_rate_mode,
             "flux_groups": cfg.flux_groups if cfg.reaction_rate_mode == "flux" else None,
             "flux_direct_nuclides": list(cfg.flux_direct_nuclides),
@@ -754,7 +756,7 @@ class CycleRunner:
                   spool=self.run_dir.resolve() / "gpu_spool", workdir=work, source_path=work / "source.h5",
                   warm_inactive=cfg.warm_inactive, energies=GROUP_STRUCTURES[cfg.flux_groups],
                   direct_nuclides=cfg.flux_direct_nuclides, direct_reactions=cfg.flux_direct_reactions,
-                  timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name,
+                  timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name, cards=cfg.gpu_cards,
                   axial_settings=({k: RUN_PROFILES[cfg.gpu_axial_profile][k]
                                    for k in ("particles", "batches", "inactive")}
                                   if cfg.gpu_axial_profile else None))
@@ -848,7 +850,8 @@ class CycleRunner:
             try:
                 res = submit(xml, self.run_dir / "gpu_spool", source=source,
                              source_out=new_src if cfg.search_warm_start else None,
-                             timeout_s=cfg.gpu_timeout_s, label=f"{self.run_dir.name}")
+                             timeout_s=cfg.gpu_timeout_s, label=f"{self.run_dir.name}",
+                             cards=cfg.gpu_cards)
                 self._keep_warm(new_src if res["source"] else None, key)
                 self._last_search_warm, self._last_search_backend = use, f"gpu:{res['card']}"
                 return float(res["k"]), float(res["k_sd"]), use
@@ -1482,6 +1485,8 @@ if __name__ == "__main__":
                          "fuel_cycle.search_backend, else cpu)")
     ap.add_argument("--gpu-search-profile", choices=RUN_PROFILES, default="gpu_search",
                     help="transport statistics for GPU search solves (default: gpu_search)")
+    ap.add_argument("--gpu-cards", type=int, default=1,
+                    help="GPUs per GPU transport, one MPI rank each (default: 1)")
     ap.add_argument("--reaction-rate-mode", choices=("direct", "flux"),
                     help="depletion reaction rates: tallied per nuclide (direct, default) or "
                          "collapsed from a multigroup flux per material (flux; run dir gets __rrflux)")
@@ -1565,6 +1570,7 @@ if __name__ == "__main__":
         warm_inactive=opts.warm_inactive,
         search_backend=pick(opts.search_backend, "search_backend", "cpu"),
         gpu_search_profile=opts.gpu_search_profile,
+        gpu_cards=opts.gpu_cards,
         pin_level=pin_level,
         axial_zones=n_zones,
         rod_program=rod_program,

@@ -198,3 +198,43 @@ def test_axial_statepoint_prefers_companion(tmp_path):
     assert axial_statepoint(sp) == tmp_path / "openmc_axial_n3.h5"
     other = tmp_path / "statepoint.100.h5"
     assert axial_statepoint(other) == other
+
+
+def _twice(a, n0, dt):
+    return a @ n0 * dt
+
+
+class _Chain:
+    def __init__(self, yields):
+        self.fission_yields = yields
+
+    def form_matrix(self, rates, fy):
+        return np.diag(rates.ravel()[:2]) * fy["y"]
+
+
+@pytest.mark.parametrize("shared_yields", [True, False])
+def test_parallel_deplete_matches_openmc(shared_yields):
+    from openmc.deplete import pool
+    n = [np.array([1.0 + i, 2.0]) for i in range(9)]
+    rates = np.arange(36, dtype=float).reshape(9, 2, 2)
+    chain = _Chain([{"y": 1.0 + i} for i in range(1 if shared_yields else 9)])
+    ref = pool.deplete(_twice, chain, n, rates, 3.0)
+    got = gd.parallel_deplete(_twice, chain, n, rates, 3.0)
+    assert len(got) == 9 and all((a == b).all() for a, b in zip(ref, got))
+
+
+def test_collapse_is_flux_weighted_and_direct_rates_win(monkeypatch):
+    """Rates = W @ flux, except the direct nuclides' direct reactions (from the tally)."""
+    w = np.arange(12, dtype=float).reshape(2, 2, 3)          # 2 nuclides, 2 reactions, 3 groups
+    monkeypatch.setattr(gd, "collapse_matrix", lambda *a: w)
+    h = gd._InjectedFluxHelper(3, 2, np.array([1.0, 2.0, 3.0, 4.0]), ["fission"], ["U238"])
+    h._materials = [types.SimpleNamespace(temperature=900.0)] * 2
+    h._mts, h._scores = [102, 18], ["(n,gamma)", "fission"]
+    h._rate_tally = types.SimpleNamespace(nuclides=["U238"])
+    h._nuclides = ["Xe135", "U238"]
+    flux = np.array([1.0, 1.0, 1.0, 0.0, 2.0, 0.0])
+    h.inject(flux, np.array([[7.0], [9.0]]))
+    got = h.get_material_rates(1, [2, 0], [0, 1])
+    assert got[2].tolist() == [2.0, 8.0]                     # Xe135: collapsed
+    assert got[0].tolist() == [14.0, 9.0]                    # U238: capture collapsed, fission direct
+    assert got[1].tolist() == [0.0, 0.0]

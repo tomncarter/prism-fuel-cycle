@@ -145,6 +145,8 @@ fresh fuel ◀── fabrication ◀── NFRC pyroprocessing ◀── in-vess
   target by the measured pin-vs-smeared bias, about +150 to +250 pcm at BOC.
 - **Reload modes** (`--reload-mode`): `tru`, `haleu_once_through`, `haleu_to_tru`; see
   [HALEU testing](#haleu-testing).
+- **GPU backends** (`--search-backend gpu`, `--depletion-backend gpu`): run k searches and depletion
+  transport on the two Intel B60s. Status, accuracy and speed: [`docs/GPU.md`](docs/GPU.md).
 - **Bookkeeping**: the state is saved to `cycle_state.json` after every cycle, so a run can
   be restarted. `mass_balance.py` checks heavy-metal closure across the whole system, and
   `burnup_map.py` writes per-assembly burnup tables and maps.

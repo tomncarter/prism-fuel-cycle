@@ -1,0 +1,57 @@
+"""fuel_cycle.loading_check.analyse: swing, cycle length and bank limits from k(t)."""
+import pytest
+
+from fuel_cycle.loading_check import analyse, k_of_rho, rho
+
+
+def _res(k, days=(0, 100, 200, 300, 400), lengths=(200.0, 400.0), worth=None, margin=200.0):
+    r = {"k_t": {"days": list(days), "k": list(k), "k_sd": [3e-4] * len(k)},
+         "margin_pcm": margin, "lengths_days": list(lengths), "rod_k_target": 1.0, "k_max": 1.04}
+    if worth is not None:       # bank worth via a fully-in / fully-out pair on the search model
+        r["k_bank_out_search"] = [1.03, 3e-4]
+        r["k_bank_in"] = [k_of_rho(rho(1.03) - worth / 1e5), 3e-4]
+    return r
+
+
+def test_rho_round_trip():
+    for k in (0.97, 1.0, 1.05):
+        assert k_of_rho(rho(k)) == pytest.approx(k)
+
+
+def test_swing_eoc_and_needed_boc_k():
+    a = analyse(_res([1.03, 1.02, 1.01, 1.00, 0.99]))
+    row = {r["days"]: r for r in a["by_length"]}
+    assert row[200.0]["k_eoc"] == pytest.approx(1.01)
+    assert row[200.0]["eoc_ok"]                                   # 1.01 >= 1.002
+    assert not row[400.0]["eoc_ok"]
+    swing = (rho(1.03) - rho(0.99)) * 1e5
+    assert row[400.0]["swing_pcm"] == pytest.approx(swing)
+    # a loading that ends at 1.002 after the same swing
+    assert rho(row[400.0]["k_boc_needed"]) == pytest.approx(rho(1.002) + swing / 1e5)
+    assert row[400.0]["within_k_max"] is False                    # needs ~1.044
+
+
+def test_longest_cycle_interpolated():
+    a = analyse(_res([1.03, 1.02, 1.01, 1.00, 0.99]))
+    # k crosses 1.002 between day 200 (1.01) and 300 (1.00): 1.002 is 80% of the way
+    assert a["max_days_at_limit"] == pytest.approx(280.0)
+
+
+def test_never_below_limit():
+    a = analyse(_res([1.05, 1.045, 1.04, 1.035, 1.03]))
+    assert a["max_days_at_limit"] is None and "stays above" in a["max_days_note"]
+
+
+def test_bank_hold_limit():
+    a = analyse(_res([1.03, 1.02, 1.01, 1.00, 0.99], worth=5000.0))
+    assert a["bank_worth_pcm"] == pytest.approx(5000.0)
+    assert rho(a["k_hold_max"]) == pytest.approx(0.05)           # rho(1.0) + 5000 pcm
+    rows = {r["days"]: r for r in a["by_length"]}
+    assert rows[400.0]["bank_can_hold"] is True                   # needs ~1.044 < ~1.053
+    tight = analyse(_res([1.03, 1.02, 1.01, 1.00, 0.99], worth=3000.0))
+    assert {r["days"]: r for r in tight["by_length"]}[400.0]["bank_can_hold"] is False
+
+
+def test_lengths_beyond_the_run_are_skipped():
+    a = analyse(_res([1.03, 1.02, 1.01, 1.00, 0.99], lengths=(400.0, 500.0)))
+    assert [r["days"] for r in a["by_length"]] == [400.0]

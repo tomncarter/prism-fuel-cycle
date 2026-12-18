@@ -37,7 +37,7 @@ def _runtime(path: Path) -> Optional[dict]:
             n_bat = int(h["n_batches"][()])
             n_inact = int(h["n_inactive"][()]) if "n_inactive" in h else None
             when = h.attrs.get("date_and_time", b"").decode()
-    except (OSError, KeyError):
+    except (OSError, KeyError, ValueError, TypeError):     # being written, or an odd file
         return None
     return dict(backend="gpu" if ver[:2] == (0, 13) else "cpu", openmc=".".join(map(str, ver)),
                 particles=n_part, batches=n_bat, inactive=n_inact, when=when,

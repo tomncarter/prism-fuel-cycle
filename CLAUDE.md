@@ -82,6 +82,17 @@ B4C is not depleted. Needs pinned absorbers: `prism_<mission>_k103_rods.json` (a
 cycle matches `depletion_results.h5` (before 2026-12-08, resuming a cycle that wasn't a process's first
 failed with `KeyError` in `transfer_volumes`, e.g. jobq #11).
 
+Startup-core loading check (`fuel_cycle/loading_check.py`, 2026-12-17): for a loadout's cycle-0 core, the control
+bank's worth (search model, fully in vs out) and a bank-out cycle-0 depletion; reports the swing, EOC k per cycle
+length, the longest cycle ending at k ≥ 1 + margin (200 pcm), the bank-out BOC k a full cycle needs and whether
+the bank can hold it (T1.1/T1.2/T7.4; `TESTING_REVIEW_2026-12.md`). GPU by default (`gpu_burnup`, no axial companion).
+Run dirs must sit directly under `runs/` (`runs/loading_check__<loadout>__<backend>`): `gpuq.py` only scans
+`runs/*/gpu_spool/`.
+```bash
+./run_openmc.sh python -m fuel_cycle.loading_check run core_loadouts/<loadout>.json [--backend gpu|cpu] [--days D] [--lengths 365,550]
+./run_openmc.sh python -m fuel_cycle.loading_check summarize    # → runs/loading_check_summary/
+```
+
 Missions (`missions.json`): UNF recycle, breakeven, breeder, weapons-Pu, reactor-Pu disposition
 (`prism_reactor_pu*`: UNF-recycle burner core fed RG-Pu), HALEU once-through (`prism_haleu_once_k103`)
 and HALEU→EG24 (`prism_haleu_eg24_k103`). A loadout's `"fuel_cycle"` block (`external_feed`,
@@ -149,7 +160,9 @@ notebooks). Runs before 2026-12-16 (incl. jobq #30) have none. Speed: 15M
 histories in 134 s on fresh fuel, ~470 s for a warm 7.5M on depleted fuel (one B60).
 Validated 2026-12-15 (`runs/rrtest_gpu` vs `rrtest_direct`, breakeven_k103, 700 d / 14 steps, 29 solves, no
 fallbacks): k within ~1σ per step, actinide EOC inventories within 0.1% (U236/U234 +0.3–0.7%, Cm244 −0.6%),
-Np237 +1.3% (same as CPU hybrid, so a flux-mode effect). ~8 min/solve at σ ≈ 30 pcm vs ~74 min projected
+Np237 +1.3% (same as CPU hybrid, so a flux-mode effect). BOC reaction rates match the CPU (`bench/np237_boc_check.py`: fission/(n,γ) within
+0.13%); an apparent −1% in (n,2n) was a correlated fluctuation (`bench/n2n_check.py`, 10⁸ histories per code:
+(n,2n) within 0.04 ± 0.2%, fast-flux tail within 0.1%, 2026-12-17). ~8 min/solve at σ ≈ 30 pcm vs ~74 min projected
 for CPU direct at the `burnup` profile (≈9×, but only ≈3× against a warm-started CPU hybrid; CPU hybrid
 measured 1.8× faster than direct per solve). The Bi209/Po209 "is negative" warnings (~1e-21) appear in CPU runs too.
 ```bash

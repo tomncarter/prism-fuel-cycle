@@ -52,12 +52,22 @@ def kind(run) -> str:
     return "other"
 
 
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:          # renamed or removed by a running job between listing and stat
+        return 0.0
+
+
 def _last_mtime(d: Path) -> float:
-    newest = d.stat().st_mtime
-    for p in d.iterdir():
-        newest = max(newest, p.stat().st_mtime)
-        if p.is_dir() and CYCLE_RE.search(p.name):
-            newest = max(newest, max((q.stat().st_mtime for q in p.iterdir()), default=0))
+    newest = _mtime(d)
+    try:
+        for p in d.iterdir():
+            newest = max(newest, _mtime(p))
+            if p.is_dir() and CYCLE_RE.search(p.name):
+                newest = max(newest, max((_mtime(q) for q in p.iterdir()), default=0))
+    except OSError:
+        pass
     return newest
 
 

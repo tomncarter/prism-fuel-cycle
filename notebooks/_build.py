@@ -13,6 +13,7 @@ Shared code lives in analysis/ (runs, timing, compare, maps, style, pins); keep 
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -858,11 +859,19 @@ next to its **smeared twin**: the single-material-per-assembly run of the same l
 """),
 ("code", SETUP + "\nfrom analysis import pins"),
 ("code", """
+def median_cycle_h(r):              # median wall hours per finished cycle; NaN if none or unreadable now
+    if not isinstance(r, str):
+        return np.nan
+    try:
+        cw = timing.cycle_wall(r)
+    except Exception as e:                       # a running job rewriting files under us
+        print(f"timing skipped for {r}: {e!r}")
+        return np.nan
+    return cw["hours"].median() if not cw.empty else np.nan
+
 pr = pins.pin_runs()
-pr["mean_cycle_h"] = [timing.cycle_wall(r)["hours"].median() if not timing.cycle_wall(r).empty else np.nan
-                      for r in pr["run"]]
-pr["twin_cycle_h"] = [timing.cycle_wall(t)["hours"].median() if isinstance(t, str) and not timing.cycle_wall(t).empty
-                      else np.nan for t in pr["smeared_twin"]]
+pr["mean_cycle_h"] = [median_cycle_h(r) for r in pr["run"]]
+pr["twin_cycle_h"] = [median_cycle_h(t) for t in pr["smeared_twin"]]
 show_cols = ["run", "profile", "axial_zones", "rods", "shuffle", "depletion_backend", "search_backend",
              "cycles_done", "cycles_target", "active", "mean_cycle_h", "smeared_twin", "twin_cycle_h"]
 pr[show_cols].style.format({"mean_cycle_h": "{:.1f}", "twin_cycle_h": "{:.1f}"}, na_rep="").hide(axis="index")
@@ -900,6 +909,8 @@ bias.round({"boec_keff": 5, "smeared_prediction": 5, "bias_pcm": 0, "unc_pcm": 0
 """),
 ("md", "## One run in detail\nPick a pin run (and, if you like, a different smeared run to compare with); re-run the cells below after changing."),
 ("code", """
+if "pr" not in globals():                    # this section run on its own
+    pr = pins.pin_runs()
 with_cycles = pr[pr["cycles_done"].fillna(0) > 0].sort_values("cycles_done", ascending=False)
 run_w = w.Dropdown(options=list(with_cycles["run"]) or list(pr["run"]), layout=w.Layout(width="90%"), description="pin run")
 smeared_opts = sorted(r for r in runs.list_runs(kinds=("cycle",)).query("~pins")["run"])
@@ -1079,8 +1090,11 @@ def main(execute: bool) -> None:
         p = HERE / old
         if p.exists() and old not in NOTEBOOKS:
             p.unlink()
+    owner = HERE.stat()
     for name, cells in NOTEBOOKS.items():
         nbf.write(nb(cells), HERE / name)
+        if os.geteuid() == 0:       # via run_openmc.sh: hand the file back so JupyterLab can save it
+            os.chown(HERE / name, owner.st_uid, owner.st_gid)
         print("wrote", name)
     if execute:
         failed = [name for name in NOTEBOOKS if not replay(name)]

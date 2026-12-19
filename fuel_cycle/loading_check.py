@@ -12,6 +12,8 @@ From k(t) with the bank out it reports, per cycle length L:
   * the reactivity swing BOC -> L (pcm)
   * the bank-out BOC k a loading would need to end at 1 + margin, assuming the same swing
   * whether the bank could hold that BOC k down to rod_k_target              (T1.1 / T7.4)
+  * whether it keeps the stuck-rod shutdown margin: bank in, its highest-worth rod stuck
+    out (one per 120-degree group, CycleRunner._stuck_rod_check)                (T3.6)
 and the longest cycle this loading supports (k(t) crossing 1 + margin).
 
 Approximations, stated in check.json: depleting with the bank out burns the core a little
@@ -113,15 +115,22 @@ def run(loadout: str, backend: str = "gpu", profile: Optional[str] = None, lengt
         save()
     res.setdefault("seconds", {})["bank_worth"] = res.get("seconds", {}).get("bank_worth", 0) + time.time() - t0
 
-    # ---- cycle-0 depletion, bank fully out --------------------------------------------------
-    t0 = time.time()
+    # ---- stuck-rod shutdown margin at BOC (T3.6) -------------------------------------------
     cycle_dir = r._cycle_dir(0)
     mats = r._build_per_assembly_mats(state.in_core, 0)
     _pin_material_ids(mats, cycle_dir, r._base_mats_dict.values())
+    if bank and "stuck_rod" not in res:
+        t0 = time.time()
+        res["stuck_rod"] = r._stuck_rod_check(state, 0, mats)
+        res["seconds"]["stuck_rod"] = time.time() - t0
+        save()
+
+    # ---- cycle-0 depletion, bank fully out --------------------------------------------------
+    t0 = time.time()
     rods = r._rods(0.0) if bank else rods_from_types(r._asm_types)
     model = r._model(state.in_core, mats, profile, rods)
     model.export_to_xml(directory=cycle_dir)
-    dep = r._deplete(model, cycle_dir)
+    dep = r._deplete(model, cycle_dir, 0)
     t, kk = openmc.deplete.Results(dep).get_keff(time_units="d")
     res["k_t"] = dict(days=t.tolist(), k=kk[:, 0].tolist(), k_sd=kk[:, 1].tolist())
     res["seconds"]["depletion"] = res["seconds"].get("depletion", 0) + time.time() - t0
@@ -152,6 +161,17 @@ def analyse(res: dict) -> dict:
         worth = (rho(res["k_bank_out_search"][0]) - rho(res["k_bank_in"][0])) * 1e5
         hold = k_of_rho(rho(res["rod_k_target"]) + worth / 1e5)   # highest bank-out BOC k it can hold
         a.update(bank_worth_pcm=worth, k_hold_max=hold)
+    sr_max = None
+    sr = res.get("stuck_rod")
+    if sr and "k_bank_out_search" in res:
+        # worth of the bank with its worst rod stuck out; the highest bank-out BOC k that still
+        # leaves the required shutdown margin with that rod stuck (worth taken as fixed)
+        w_sr = (rho(res["k_bank_out_search"][0]) - rho(sr["k_stuck"])) * 1e5
+        sr_max = k_of_rho((w_sr - sr["required_pcm"]) / 1e5)
+        a.update(stuck_rod_k=sr["k_stuck"], stuck_rod_margin_pcm=sr["margin_pcm"],
+                 stuck_rod_margin_sd_pcm=sr["margin_sd_pcm"], stuck_rod_required_pcm=sr["required_pcm"],
+                 stuck_rod_pass=sr["pass"], stuck_rod_slot=sr["worst_slot"],
+                 stuck_bank_worth_pcm=w_sr, k_stuck_rod_max=sr_max)
     rows = []
     for L in res["lengths_days"]:
         if L > days[-1] + 1e-6:
@@ -162,6 +182,7 @@ def analyse(res: dict) -> dict:
         rows.append(dict(days=L, k_eoc=k_eoc, swing_pcm=swing, eoc_ok=k_eoc >= k_lim,
                          k_boc_needed=k_need,
                          bank_can_hold=None if hold is None else bool(k_need <= hold),
+                         stuck_rod_ok=None if sr_max is None else bool(k_need <= sr_max),
                          within_k_max=bool(k_need <= res["k_max"])))
     a["by_length"] = rows
     return a
@@ -174,6 +195,11 @@ def _print(res: dict) -> None:
     if "bank_worth_pcm" in a:
         print(f"  bank worth {a['bank_worth_pcm']:.0f} pcm -> holds a bank-out BOC k up to {a['k_hold_max']:.4f} "
               f"at k = {res['rod_k_target']}")
+    if "stuck_rod_margin_pcm" in a:
+        print(f"  T3.6 stuck rod ({a['stuck_rod_slot']}): k {a['stuck_rod_k']:.5f}, shutdown margin "
+              f"{a['stuck_rod_margin_pcm']:.0f} ± {a['stuck_rod_margin_sd_pcm']:.0f} pcm (need "
+              f"{a['stuck_rod_required_pcm']:.0f}): {'pass' if a['stuck_rod_pass'] else 'FAIL'}; keeps the margin "
+              f"up to a bank-out BOC k of {a['k_stuck_rod_max']:.4f}")
     m = a.get("max_days_at_limit")
     print(f"  longest cycle ending at k >= {a['k_limit']:.4f}: "
           + (a.get("max_days_note", "") if m is None else f"{m:.0f} d"))
@@ -182,6 +208,7 @@ def _print(res: dict) -> None:
               f"needs BOC k {row['k_boc_needed']:.4f}  "
               f"{'EOC ok' if row['eoc_ok'] else 'EOC LOW'}  "
               f"bank {'?' if row['bank_can_hold'] is None else ('can hold' if row['bank_can_hold'] else 'CANNOT hold')}  "
+              f"stuck rod {'?' if row.get('stuck_rod_ok') is None else ('ok' if row['stuck_rod_ok'] else 'FAILS')}  "
               f"{'<= k_max' if row['within_k_max'] else '> k_max ' + str(res['k_max'])}")
 
 
@@ -199,6 +226,8 @@ def summarize(root: Path = RUNS) -> None:
                              profile=res["profile"], cycle_length_days=res["cycle_length_days"],
                              k_boc_out=a["k_boc_out"], bank_worth_pcm=a.get("bank_worth_pcm"),
                              k_hold_max=a.get("k_hold_max"), max_days_at_limit=a.get("max_days_at_limit"),
+                             stuck_rod_margin_pcm=a.get("stuck_rod_margin_pcm"),
+                             k_stuck_rod_max=a.get("k_stuck_rod_max"),
                              **row))
     if not rows:
         print("no finished checks under", root)

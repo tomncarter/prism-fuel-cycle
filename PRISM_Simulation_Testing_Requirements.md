@@ -51,6 +51,9 @@ Sodium void worth (full-core voiding) must remain below the prompt criticality t
 **T3.5 — Prompt neutron lifetime Λ**
 Λ must be computed and must fall in the range 3–6 × 10⁻⁷ s, consistent with fast reactor benchmarks. Values outside this range indicate a geometry or cross-section library error.
 
+**T3.6 — Stuck-rod shutdown margin**
+At the beginning of every cycle (the point of largest excess reactivity), the primary control bank fully inserted with its highest-worth rod stuck fully withdrawn must leave the core subcritical by at least 1000 pcm (shutdown margin −ρ, 2σ), without credit for the ultimate shutdown system. The highest-worth rod is found by evaluating one representative rod of each 120° symmetry group of the bank. Applies to every cycle, including startup and transition cycles. The 1000 pcm criterion is assumed (commercial safety analyses use ~1 % Δk; no PRISM value is available); it is the ultimate check on how much excess reactivity a reload may carry (`k_target`).
+
 ---
 
 ## T4 — Isotopic Evolution

@@ -71,6 +71,14 @@ class CycleRecord:
     # start, and the search model's k at the BOC position (pin/smeared bias with rods in)
     rod_insertion: List[float] = field(default_factory=list)
     boec_search_keff: Optional[float] = None
+    cycle_days: Optional[float] = None   # irradiation days (None: records before 2026-12-19, = the run's length)
+    # Stuck-rod check at BOC (T3.6, CycleRunner._stuck_rod_check): k with the bank in but the
+    # highest-worth rod out, its shutdown margin (pcm), that rod's slot, and k with all bank rods in
+    stuck_rod_k: Optional[float] = None
+    stuck_rod_k_unc: Optional[float] = None
+    stuck_rod_margin_pcm: Optional[float] = None
+    stuck_rod_slot: Optional[str] = None
+    bank_in_k: Optional[float] = None
 
 
 @dataclass
@@ -89,6 +97,9 @@ class CycleState:
     u_stock_g: Dict[str, float] = field(default_factory=dict)    # recovered U awaiting fab
     ledger_g: Dict[str, float] = field(default_factory=dict)
     slot_power: Dict[str, float] = field(default_factory=dict)  # slot -> last cycle's relative power
+    # flatten: screen candidate patterns by transport (CycleRunner._screen_patterns).  None in
+    # states from before 2026-12-19, which keep the old sorted flatten when resumed
+    shuffle_screen: Optional[bool] = None
     # cumulative HM flows: external_tru, makeup_u, waste, decay_loss, nfrc_in, fabricated
 
     # ------------------------------------------------------------------ I/O --
@@ -114,6 +125,7 @@ class CycleState:
             u_stock_g=d.get("u_stock_g", {}),
             ledger_g=d.get("ledger_g", {}),
             slot_power=d.get("slot_power", {}),
+            shuffle_screen=d.get("shuffle_screen"),
         )
 
     def add_to_ledger(self, key: str, grams: float) -> None:

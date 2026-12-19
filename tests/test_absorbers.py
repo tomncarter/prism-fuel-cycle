@@ -66,3 +66,42 @@ def test_model_builds_with_rods():
     assert {"b4c_control", "b4c_ultimate_shutdown", "rod_plenum_control"} <= names
     moving = [c for c in model.geometry.get_all_cells().values() if c.name.endswith("_moving_part")]
     assert len(moving) == 2 and all(c.translation is not None for c in moving)
+
+
+def test_stuck_rod_check_holds_one_rod_out(tmp_path, monkeypatch):
+    """T3.6: one search per 120-degree group of control slots with that rod withdrawn (its own
+    universe) and the rest of the bank in; the worst case sets the margin."""
+    import json
+    from fuel_cycle.batch_manager import BatchConfig
+    from fuel_cycle.cycle_runner import CycleRunner, CycleRunnerConfig
+    from fuel_cycle.state import CycleState
+
+    cfg = CycleRunnerConfig(cycle_length_days=40.0, rod_program=True, profile="smoke",
+                            search_profile="smoke", batch=BatchConfig.prism_breeder())
+    r = CycleRunner(LOADOUT, str(tmp_path), cfg)
+    r._load_loadout()
+    positions, _ = load_core(LOADOUT)
+    state = CycleState.initialize(positions, "t", fuel_types=r._fuel_types)
+    mats = r._build_per_assembly_mats(state.in_core, 0)
+    seen = []
+
+    def fake(in_core, mats_, rods, workdir):
+        pos = r._positions_for(in_core)
+        stuck = [p for p in pos if p.universe == "u_absorber_control_stuck"]
+        ins = {u: spec.insertion for u, spec in rods.items()}
+        assert ins["u_absorber_control"] == 1.0
+        if stuck:
+            assert len(stuck) == 1 and ins["u_absorber_control_stuck"] == 0.0
+            model = r._model(in_core, mats_, "smoke", rods)          # the builder takes it
+            assert any(c.name and "control_stuck" in c.name for c in model.geometry.get_all_cells().values())
+        seen.append((stuck[0].q, stuck[0].r) if stuck else None)
+        k = {None: 0.95, (-3, 0): 0.985, (-6, 3): 0.97, (-3, -3): 0.975}[seen[-1]]
+        return k, 0.0005, False
+
+    monkeypatch.setattr(r, "_search_keff", fake)
+    doc = r._stuck_rod_check(state, 0, mats)
+    assert seen[0] is None and len(seen) == 4 and r._stuck_slot is None
+    assert doc["worst_slot"] == "-3,0" and abs(doc["k_stuck"] - 0.985) < 1e-12
+    assert abs(doc["margin_pcm"] - 0.015 / 0.985 * 1e5) < 1e-6
+    assert doc["pass"]                                 # 1523 - 2 x 52 >= 1000
+    assert json.loads((tmp_path / "cycle_000" / "stuck_rod.json").read_text())["worst_slot"] == "-3,0"

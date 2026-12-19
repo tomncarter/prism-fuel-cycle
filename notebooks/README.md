@@ -14,8 +14,9 @@ cover cycle runs, rod programmes, pin-level and GPU runs without `postprocess.py
 | `05_inventories.ipynb` | Pu / MA / U / FP masses through a cycle by zone; Pu vector and MA/TRU cycle to cycle |
 | `06_spectra_and_leakage.ipynb` | Driver-fuel spectrum per lethargy BOC vs EOC; radial/axial leakage per source neutron |
 | `07_pin_level_runs.ipynb` | Pin-level (`__pins`) runs next to their smeared twins: pin − smeared search bias per cycle, k/CR/TRU/reload scale, axial burnup shape, axial peaking core map and local peak burnup, nuclides by axial zone, hours per cycle |
+| `08_blanket_breeding.ipynb` | One run's blankets: net fissile change per cycle by zone (drivers vs blankets), hex map of fissile gain / Pu/HM / Pu240/Pu per blanket, fissile and Pu grade through a cycle, buildup with residence and the discharged blankets, Pu/HM by axial zone, blanket gain across runs |
 
-Shared code is in `../analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`); keep notebook
+Shared code is in `../analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`, `breeding`); keep notebook
 cells thin and put reusable loaders there.
 
 ## Editing

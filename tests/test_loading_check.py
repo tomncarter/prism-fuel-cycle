@@ -55,3 +55,19 @@ def test_bank_hold_limit():
 def test_lengths_beyond_the_run_are_skipped():
     a = analyse(_res([1.03, 1.02, 1.01, 1.00, 0.99], lengths=(400.0, 500.0)))
     assert [r["days"] for r in a["by_length"]] == [400.0]
+
+
+def test_stuck_rod_limit():
+    """T3.6: worth of the bank with its worst rod stuck sets the highest bank-out BOC k that
+    keeps the required shutdown margin."""
+    r = _res([1.03, 1.02, 1.01, 1.00, 0.99], worth=5000.0)
+    k_stuck = k_of_rho(rho(1.03) - 0.04)                         # stuck bank worth 4000 pcm
+    r["stuck_rod"] = {"k_stuck": k_stuck, "margin_pcm": -rho(k_stuck) * 1e5, "margin_sd_pcm": 30.0,
+                      "required_pcm": 1000.0, "pass": True, "worst_slot": "-3,0"}
+    a = analyse(r)
+    assert a["stuck_bank_worth_pcm"] == pytest.approx(4000.0)
+    assert rho(a["k_stuck_rod_max"]) == pytest.approx(0.03)      # 4000 - 1000 pcm
+    rows = {x["days"]: x for x in a["by_length"]}
+    assert rows[200.0]["stuck_rod_ok"] is True                    # needs ~1.022 < ~1.031
+    assert rows[400.0]["stuck_rod_ok"] is False                   # needs ~1.044
+    assert "stuck_rod_ok" in rows[200.0] and analyse(_res([1.03] * 5))["by_length"][0]["stuck_rod_ok"] is None

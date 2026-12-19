@@ -17,7 +17,17 @@ Strategies (STRATEGIES):
                as in `flatten` (fresh fuel mid-zone rather than at the edge)
   flatten      importance-ranked: the most reactive assemblies (fresh, then
                least burned) into the slots that made the least power last
-               cycle, the most burned into the hottest slots
+               cycle, the most burned into the hottest slots.  scatter > 0 adds a
+               penalty for reactive neighbours, so fresh fuel is not clustered.
+               cycle_runner screens candidate_plans() by transport and keeps the
+               lowest peak (CycleRunner._screen_patterns)
+
+Why flatten alone fails (2026-12-19, breakeven k103, 20 cycles): sorting every batch by
+importance puts like-aged fuel together (52 % of a fresh driver's neighbours fresh vs 13 %
+in place), and a slot's flux rises ~1 %/% with its neighbours' fissile content, so the
+fresh cluster makes its own peak: 1.55 × driver mean vs 1.35 in place.  A local
+first-order power predictor fitted to those runs ranked the strategies backwards, hence
+transport screening rather than a predictor.
 
 "Burned" is the FIMA the cycle runner records at each EOC; "importance" is
 last cycle's relative power per slot (CycleState.slot_power), with ring
@@ -106,28 +116,57 @@ def _importance(slot_qr, slot_power, g):
 
 
 def plan_shuffle(strategy: str, in_core: dict, slot_qr: dict, slot_type: dict,
-                 slot_power: dict | None = None, types=None) -> ShufflePlan:
+                 slot_power: dict | None = None, types=None, scatter: float = 0.0) -> ShufflePlan:
     """
     in_core:   assembly id -> InCoreEntry, after this refuelling's discharge
     slot_qr:   slot id -> (q, r) for every fuel slot
     slot_type: slot id -> assembly type
     types:     assembly types to shuffle (others stay in place); default all
+    scatter:   flatten only: weight of the reactive-neighbour penalty (0 = pure sort)
     """
     if strategy not in STRATEGIES:
         raise ValueError(f"unknown shuffle strategy {strategy!r}; choose from {STRATEGIES}")
     plan = ShufflePlan(strategy)
     occupied = {e.position_id for e in in_core.values()}
+    placed: dict = {}            # (q, r) -> reactivity (1 fresh .. 0 most burned) of what goes there
+    fima_max = max((e.fima for e in in_core.values()), default=0.0) or 1.0
     for t in sorted(set(slot_type.values())):
         t_slots = {s: slot_qr[s] for s in slot_qr if slot_type[s] == t}
         vacant = [s for s in t_slots if s not in occupied]
         if strategy == "in_place" or (types is not None and t not in types):
             plan.fresh_slots += sorted(vacant)
             continue
-        _plan_type(plan, strategy, t_slots, in_core, slot_power or {}, vacant)
+        _plan_type(plan, strategy, t_slots, in_core, slot_power or {}, vacant,
+                   scatter=scatter, placed=placed, fima_max=fima_max)
     return plan
 
 
-def _plan_type(plan, strategy, t_slots, in_core, slot_power, vacant):
+def candidate_plans(in_core: dict, slot_qr: dict, slot_type: dict, slot_power: dict | None = None,
+                    types=None, scatters=(1.0, 3.0)) -> dict:
+    """The loading patterns flatten screens: name -> ShufflePlan."""
+    out = {"in_place": plan_shuffle("in_place", in_core, slot_qr, slot_type, slot_power, types),
+           "low_leakage": plan_shuffle("low_leakage", in_core, slot_qr, slot_type, slot_power, types),
+           "flatten_sorted": plan_shuffle("flatten", in_core, slot_qr, slot_type, slot_power, types)}
+    for x in scatters:
+        out[f"flatten_scatter{x:g}"] = plan_shuffle("flatten", in_core, slot_qr, slot_type, slot_power,
+                                                     types, scatter=x)
+    return out
+
+
+NEIGHBOURS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1))
+
+
+def _neighbour_reactivity(g, t_slots, placed) -> float:
+    """Mean over the group's slots of the summed reactivity already placed next to them."""
+    tot = 0.0
+    for s in g:
+        q, r = t_slots[s]
+        tot += sum(placed.get((q + dq, r + dr), 0.0) for dq, dr in NEIGHBOURS)
+    return tot / len(g)
+
+
+def _plan_type(plan, strategy, t_slots, in_core, slot_power, vacant, scatter=0.0, placed=None,
+               fima_max=1.0):
     groups = symmetry_groups(t_slots)
     at = {e.position_id: mid for mid, e in in_core.items()}
     # a unit = what moves together: the assemblies of one symmetry group (None = fresh)
@@ -162,6 +201,22 @@ def _plan_type(plan, strategy, t_slots, in_core, slot_power, vacant):
             gs = sorted(gs, key=lambda g: -ring[tuple(g)])
             us = sorted(us, key=burn)
             pairs = list(zip(us, gs))
+        elif strategy == "flatten" and scatter > 0.0:
+            # most reactive first; each takes the slot group with the lowest importance rank
+            # + scatter × reactivity already placed around it (fresh = 1, most burned = 0)
+            order = sorted(gs, key=lambda g: imp[tuple(g)])
+            rank = {tuple(g): i / max(len(order) - 1, 1) for i, g in enumerate(order)}
+            free = list(order)
+            pairs = []
+            for u in sorted(us, key=burn):
+                g = min(free, key=lambda g: rank[tuple(g)]
+                        + scatter * _neighbour_reactivity(g, t_slots, placed) / 6.0)
+                free.remove(g)
+                pairs.append((u, g))
+                react = 1.0 if u[0] == "fresh" else max(
+                    0.0, 1.0 - sum(in_core[m].fima for m in u[2]) / len(u[2]) / fima_max)
+                for s in g:
+                    placed[tuple(t_slots[s])] = react
         elif strategy == "flatten":     # most reactive into the coolest slots
             gs = sorted(gs, key=lambda g: imp[tuple(g)])
             us = sorted(us, key=burn)

@@ -65,7 +65,8 @@ from fuel_cycle.nfrc import (
 )
 from fuel_cycle.batch_manager import BatchConfig, BatchManager
 from fuel_cycle.smeared import Smearer
-from fuel_cycle.shuffle import STRATEGIES, apply_plan, plan_shuffle, symmetric_stagger
+from fuel_cycle.shuffle import (STRATEGIES, apply_plan, candidate_plans, plan_shuffle, symmetric_stagger,
+                                symmetry_groups)
 from fuel_cycle.search import DRIVER_UNIVERSES, secant_search
 
 
@@ -119,6 +120,9 @@ class CycleRunnerConfig:
     cycle_length_days: Optional[float] = None
     # irradiation days per cycle; None = the loadout's "cycle_length_days"
     # (Triplett 2012: 23 months breakeven/breeder, 12 months UNF recycle), else 365
+    first_cycle_days: Optional[float] = None
+    # cycle 0 only (a shorter startup cycle: the all-fresh startup core carries less excess than
+    # the bank-out BOC k a full cycle needs, fuel_cycle.loading_check); None = cycle_length_days
     first_steps_days: tuple = (5.0, 25.0) # short leading steps let Xe-135 / Sm-149 saturate
     max_step_days: float = 60.0           # remaining days split into steps no longer than this
 
@@ -142,6 +146,12 @@ class CycleRunnerConfig:
 
     # Loading pattern at each refuelling (fuel_cycle.shuffle.STRATEGIES); drivers only
     shuffle: str = "in_place"
+    # flatten: screen candidate patterns (in_place, low_leakage, sorted and scattered flatten) by
+    # one search-model transport each, keep the lowest peak driver power among those within
+    # shuffle_screen_k_tol_pcm of the most reactive (fuel_cycle/shuffle.py, 2026-12-19)
+    shuffle_screen: bool = True
+    shuffle_screen_profile: str = "shuffle_screen"
+    shuffle_screen_k_tol_pcm: float = 300.0
 
     # Reload fissile search: each reload's driver TRU fraction is set so the
     # next cycle's BOEC k-eff hits k_target (T1.1); above k_max the run halts (T7.4)
@@ -166,6 +176,15 @@ class CycleRunnerConfig:
     rod_tol_pcm: float = 100.0
     rod_slope: float = 0.05               # first-guess dk per unit withdrawal (bank worth)
     rod_max_iter: int = 6
+
+    # Stuck-rod shutdown margin (T3.6): at every BOC, k with the whole rod_bank fully
+    # inserted except the highest-worth rod, which stays fully withdrawn (one representative
+    # per 120-degree symmetry group of the bank's slots; the USS stays at its loadout
+    # insertion).  Passes if the shutdown margin -rho(k) - 2 sigma >= stuck_rod_margin_pcm.
+    # 1000 pcm (1 %) is an assumed criterion: commercial safety reports use ~1 %, ANL's ABTR
+    # reports its own margins; there is no PRISM value in sources/.  Search model + bias.
+    stuck_rod_check: bool = True
+    stuck_rod_margin_pcm: float = 1000.0
 
     # Warm-started searches: each search transport writes its final fission source, and the
     # next one on the same core (same assemblies in the same slots: rod searches within a
@@ -208,11 +227,24 @@ class CycleRunnerConfig:
 
     @property
     def timesteps(self) -> list[float]:
-        """Depletion steps (days) covering one cycle."""
+        """Depletion steps (days) covering one standard cycle."""
+        return self._steps(self.cycle_length_days)
+
+    def days_for(self, cycle: int) -> float:
+        """Irradiation days of `cycle` (first_cycle_days for cycle 0 when set)."""
+        if cycle == 0 and self.first_cycle_days:
+            return float(self.first_cycle_days)
+        return self.cycle_length_days
+
+    def timesteps_for(self, cycle: int) -> list[float]:
+        """Depletion steps (days) of `cycle`."""
+        return self._steps(self.days_for(cycle))
+
+    def _steps(self, length: float) -> list[float]:
         lead = [d for d in self.first_steps_days]
-        rest = self.cycle_length_days - sum(lead)
+        rest = length - sum(lead)
         if rest <= 0.0:
-            return [self.cycle_length_days]
+            return [length]
         n = math.ceil(rest / self.max_step_days)
         return lead + [rest / n] * n
 
@@ -421,6 +453,7 @@ class CycleRunner:
         self._blanket_types: frozenset = frozenset()
         self._timing: dict = {}          # this cycle's wall-clock record -> cycle_NNN/timing.json
         self._search_kind = "search"     # what _search_keff is searching for ("rod", "reload")
+        self._stuck_slot: Optional[tuple] = None   # (q, r) of a bank rod held out (_stuck_rod_check)
 
     # ------------------------------------------------------------------ public
 
@@ -444,7 +477,7 @@ class CycleRunner:
         for _ in range(n_cycles):
             cycle = state.current_cycle
             print(f"\n{'='*60}")
-            print(f"  Cycle {cycle:03d}  ({self.cfg.cycle_length_days:.0f} d  "
+            print(f"  Cycle {cycle:03d}  ({self.cfg.days_for(cycle):.0f} d  "
                   f"@ {self.cfg.power_MWth} MWth)")
             print(f"{'='*60}")
 
@@ -505,7 +538,8 @@ class CycleRunner:
             "search_backend": cfg.search_backend,
             "search_profile": cfg.gpu_search_profile if cfg.search_backend == "gpu" else cfg.search_profile,
             "pin_level": bool(self._pin_lattices), "axial_zones": self._n_zones,
-            "rod_program": bool(cfg.rod_program), "n_steps": len(cfg.timesteps),
+            "rod_program": bool(cfg.rod_program), "n_steps": len(cfg.timesteps_for(cycle)),
+            "cycle_days": cfg.days_for(cycle),
             "resumed": os.path.exists(os.path.join(cycle_dir, "depletion_results.h5")),
             "phases": {}, "steps": [], "searches": [],
         }
@@ -530,6 +564,10 @@ class CycleRunner:
             "target_cycles": state.current_cycle + n_cycles,
             "cycle_length_days": cfg.cycle_length_days,
             "timesteps_days": cfg.timesteps,
+            "first_cycle_days": cfg.first_cycle_days,
+            "stuck_rod_check": bool(cfg.stuck_rod_check),
+            "stuck_rod_margin_pcm": cfg.stuck_rod_margin_pcm,
+            "first_cycle_timesteps_days": cfg.timesteps_for(0) if cfg.first_cycle_days else None,
             "profile": cfg.profile,
             "search_profile": cfg.search_profile,
             "search_warm_start": cfg.search_warm_start,
@@ -549,6 +587,9 @@ class CycleRunner:
             "k_max": cfg.k_max,
             "reload_mode": cfg.reload_mode,
             "shuffle": cfg.shuffle,
+            "shuffle_screen": cfg.shuffle_screen if cfg.shuffle == "flatten" else None,
+            "shuffle_screen_profile": cfg.shuffle_screen_profile if cfg.shuffle == "flatten" else None,
+            "shuffle_screen_k_tol_pcm": cfg.shuffle_screen_k_tol_pcm if cfg.shuffle == "flatten" else None,
             "rod_program": ({"bank": list(cfg.rod_bank), "k_target": cfg.rod_k_target}
                             if cfg.rod_program else None),
             "external_feed": cfg.nfrc.external_feed,
@@ -724,6 +765,8 @@ class CycleRunner:
                 if p.material_id not in slot_to_asm:
                     raise RuntimeError(f"Fuel slot {p.material_id} is empty")
                 p = replace(p, material_id=slot_to_asm[p.material_id])
+            elif self._stuck_slot is not None and (p.q, p.r) == self._stuck_slot:
+                p = replace(p, universe=absorber_universe(f"{p.type}_stuck"))   # its own rod spec
             out.append(p)
         return out
 
@@ -762,9 +805,9 @@ class CycleRunner:
                                   if cfg.gpu_axial_profile else None))
         return lambda: GPUCoupledOperator(model, cfg.chain_file, prev_results=prev_results, **kw)
 
-    def _deplete(self, model: openmc.Model, cycle_dir: str) -> str:
+    def _deplete(self, model: openmc.Model, cycle_dir: str, cycle: int) -> str:
         """Run (or resume) this cycle's depletion; return the results path."""
-        timesteps = self.cfg.timesteps
+        timesteps = self.cfg.timesteps_for(cycle)
         dep_h5 = os.path.join(cycle_dir, "depletion_results.h5")
         prev_results = None
         remaining = timesteps
@@ -780,8 +823,10 @@ class CycleRunner:
         make_operator = self._operator(model, cycle_dir, prev_results)
         orig_dir = os.getcwd()
         os.chdir(cycle_dir)
+        t_dep = time.time()
         try:
             operator = make_operator()
+            t_init = time.time() - t_dep
             integrator = openmc.deplete.CECMIntegrator(
                 operator,
                 timesteps=remaining,
@@ -791,7 +836,28 @@ class CycleRunner:
             integrator.integrate()
         finally:
             os.chdir(orig_dir)
+        self._depletion_detail(operator, t_init, time.time() - t_dep)
         return dep_h5
+
+    def _depletion_detail(self, operator, t_init: float, total_s: float) -> dict:
+        """
+        Where a depletion run's wall time went, from the GPU operator's sub-phase timers
+        (GPUCoupledOperator.timing_summary): operator_init (building the operator), its phases
+        (export, gpu_prepare/queue/container/transport/convert, inject, rate_collapse,
+        bos_write, axial_*), and cram_and_other = the rest (CRAM, results I/O, integrator).
+        Added up per cycle in timing.json["depletion_detail"]; returns {"depletion_detail": ...}
+        for the step record (empty for the CPU operator).
+        """
+        if operator is None or not hasattr(operator, "timing_summary"):
+            return {}
+        summ = operator.timing_summary()
+        det = {"operator_init": round(t_init, 1), **summ["phases"]}
+        det["cram_and_other"] = round(max(total_s - sum(det.values()), 0.0), 1)
+        agg = self._timing.setdefault("depletion_detail", {})
+        for k, v in det.items():
+            agg[k] = round(agg.get(k, 0.0) + v, 1)
+        self._timing.setdefault("depletion_solves", []).extend(summ["solves"])
+        return {"depletion_detail": det}
 
     def _model(self, in_core: dict, mats: dict, profile: str, rods: dict,
                smeared: bool = False, warm_source: Optional[Path] = None) -> openmc.Model:
@@ -968,7 +1034,7 @@ class CycleRunner:
         """
         cfg = self.cfg
         cycle_dir = self._cycle_dir(cycle)
-        timesteps = cfg.timesteps
+        timesteps = cfg.timesteps_for(cycle)
         dep_h5 = os.path.join(cycle_dir, "depletion_results.h5")
         log_path = Path(cycle_dir) / "rod_program.json"
         done, prev = 0, None
@@ -999,17 +1065,21 @@ class CycleRunner:
             make_operator = self._operator(model, cycle_dir, prev)
             orig_dir = os.getcwd()
             os.chdir(cycle_dir)
+            operator = None
             try:
                 with self._timed("depletion"):
                     operator = make_operator()
+                    t_init = time.time() - t_dep
                     _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
                                       timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
             finally:
                 os.chdir(orig_dir)
+            dep_s = time.time() - t_dep
             self._timing["steps"].append({"step": i, "days": timesteps[i],
                                           "rod_search_s": round(t_dep - t_step, 1),
-                                          "depletion_s": round(time.time() - t_dep, 1),
-                                          "rod_evaluations": pos.get("evaluations")})
+                                          "depletion_s": round(dep_s, 1),
+                                          "rod_evaluations": pos.get("evaluations"),
+                                          **self._depletion_detail(operator, t_init, dep_s)})
             prev = openmc.deplete.Results(dep_h5)
             k = prev.get_keff()[1][i]   # this step's BOS solve, at the new bank position
             log.append({"step": i, "days": timesteps[i], **pos,
@@ -1050,13 +1120,17 @@ class CycleRunner:
             state.add_to_ledger("initial_tru", _tru_g(boc_hm))
             state.add_to_ledger("initial_u", sum(boc_hm.values()) - _tru_g(boc_hm))
 
+        # ---- Stuck-rod shutdown margin at BOC (T3.6) --------------------------
+        with self._timed("stuck_rod"):
+            stuck = self._stuck_rod_check(state, cycle, per_asm_mats)
+
         # ---- Run depletion and extract results ------------------------------
         rod_log = []
         if self.cfg.rod_program:
             dep_h5, rod_log = self._deplete_with_rods(state, cycle, per_asm_mats)
         else:
             with self._timed("depletion"):
-                dep_h5 = self._deplete(model, cycle_dir)
+                dep_h5 = self._deplete(model, cycle_dir, cycle)
         t_eoc = time.time()
         results = openmc.deplete.Results(dep_h5)
         boec_k, boec_u, eoec_k, eoec_u = _read_keff(results)
@@ -1068,7 +1142,7 @@ class CycleRunner:
         boc_hm = _sum_comps(self._asm_hm_g(boc_mats, mid) for mid in in_core_ids)
         eoc_hm = _sum_comps(self._asm_hm_g(eoc_mats, mid) for mid in in_core_ids)
         tru_g, ma_frac = compute_tru_metrics(boc_hm)
-        cr = _compute_cr(cycle_dir, self.cfg.timesteps)
+        cr = _compute_cr(cycle_dir, self.cfg.timesteps_for(cycle))
         self._update_burn(state, boc_mats, eoc_mats)
 
         # ---- Discharge and cooling ------------------------------------------
@@ -1117,6 +1191,7 @@ class CycleRunner:
 
         return CycleRecord(
             cycle=cycle,
+            cycle_days=self.cfg.days_for(cycle),
             boec_keff=boec_k,
             boec_keff_unc=boec_u,
             eoec_keff=eoec_k,
@@ -1139,6 +1214,11 @@ class CycleRunner:
             search_model="smeared" if self._smeared_search else "same",
             rod_insertion=[e["insertion"] for e in rod_log],
             boec_search_keff=rod_log[0]["k_search"] if rod_log and rod_log[0]["step"] == 0 else None,
+            stuck_rod_k=stuck["k_stuck"] if stuck else None,
+            stuck_rod_k_unc=stuck["k_stuck_sd"] if stuck else None,
+            stuck_rod_margin_pcm=stuck["margin_pcm"] if stuck else None,
+            stuck_rod_slot=stuck["worst_slot"] if stuck else None,
+            bank_in_k=stuck["k_all_in"] if stuck else None,
         )
 
     def _update_burn(self, state: CycleState, boc_mats: dict, eoc_mats: dict) -> None:
@@ -1157,19 +1237,133 @@ class CycleRunner:
 
     def _shuffle(self, state: CycleState, cycle: int, discharged: list) -> None:
         """Plan and apply this refuelling's loading pattern; record it in shuffle.json."""
-        plan = plan_shuffle(
-            self.cfg.shuffle, state.in_core, self._slot_qr,
-            {p.material_id: p.type for p in self._positions if p.type in self._fuel_types},
-            slot_power=state.slot_power, types=self._driver_types,
-        )
+        slot_type = {p.material_id: p.type for p in self._positions if p.type in self._fuel_types}
+        if state.shuffle_screen is None:      # legacy state (sorted flatten) unless it is a new run
+            state.shuffle_screen = self.cfg.shuffle_screen if not state.cycle_records else False
+        screen = None
+        if self.cfg.shuffle == "flatten" and self.cfg.shuffle_screen and state.shuffle_screen:
+            plan, screen = self._screen_patterns(state, cycle, slot_type)
+        else:
+            plan = plan_shuffle(
+                self.cfg.shuffle, state.in_core, self._slot_qr, slot_type,
+                slot_power=state.slot_power, types=self._driver_types,
+            )
         doc = plan.to_dict(state.in_core, self._slot_qr, discharged)   # before the move: from = old slot
         apply_plan(plan, state.in_core, self._slot_qr)
         doc["cycle_completed"] = cycle
+        if screen is not None:
+            doc["screen"] = screen
         with open(os.path.join(self._cycle_dir(cycle), "shuffle.json"), "w") as f:
             json.dump(doc, f, indent=1)
         if plan.moves:
             print(f"  Shuffle ({plan.strategy}): {len(plan.moves)} moves, "
                   f"{len(plan.fresh_slots)} fresh slots" + ("" if plan.symmetric else " (asymmetric)"))
+
+    def _screen_patterns(self, state: CycleState, cycle: int, slot_type: dict) -> tuple:
+        """
+        flatten: one search-model transport per candidate pattern (shuffle.candidate_plans), fresh
+        drivers fabricated at the last reload scale (dry run), the bank at last cycle's BOC
+        insertion.  Peak = highest 120°-group-mean driver fission rate / driver mean.  Keeps the
+        lowest peak among candidates whose k is within shuffle_screen_k_tol_pcm of the best.
+        Returns (plan, screen record for shuffle.json).
+        """
+        import copy
+        cfg = self.cfg
+        cands = candidate_plans(state.in_core, self._slot_qr, slot_type, state.slot_power,
+                                types=self._driver_types)
+        last = state.cycle_records[-1] if state.cycle_records else None
+        bank = (last.rod_insertion[0] if cfg.rod_program and last is not None and last.rod_insertion
+                else None)
+        rods = self._rods(bank) if cfg.rod_program else rods_from_types(self._asm_types)
+        scale = self._last_scale(state)
+        root = Path(self._cycle_dir(cycle)) / "shuffle_screen"
+        groups = symmetry_groups({s: q for s, q in self._slot_qr.items()
+                                  if slot_type.get(s) in self._driver_types})
+        rows = []
+        for name, plan in cands.items():
+            trial = copy.deepcopy(state)
+            apply_plan(plan, trial.in_core, self._slot_qr)
+            fresh, _ = self._reload(trial, cycle, scale, dry_run=True)
+            in_core = dict(trial.in_core)
+            in_core.update({e.material_id: e for e in fresh})
+            k, sd, power = self._pattern_power(in_core, cycle + 1, rods, root / name)
+            slot_of = {e.position_id: mid for mid, e in in_core.items()}
+            gmean = []
+            for g in groups:
+                vals = [power[slot_of[s]] for s in g if slot_of.get(s) in power]
+                if vals:
+                    gmean.append((sum(vals) / len(vals), g[0]))
+            peak, peak_slot = max(gmean)
+            rows.append(dict(name=name, k=k, k_sd=sd, peak=peak, peak_slot=peak_slot,
+                             moves=len(plan.moves), symmetric=plan.symmetric))
+            print(f"  shuffle screen {name:20s}: k = {k:.5f} ± {sd:.5f}, peak driver power "
+                  f"{peak:.3f} × mean ({peak_slot})")
+        k_best = max(r["k"] for r in rows)
+        ok = [r for r in rows if (k_best - r["k"]) * 1e5 <= cfg.shuffle_screen_k_tol_pcm]
+        chosen = min(ok, key=lambda r: r["peak"])
+        shutil.rmtree(root, ignore_errors=True)
+        print(f"  shuffle screen: chose {chosen['name']} (peak {chosen['peak']:.3f}, "
+              f"k {chosen['k']:.5f})")
+        return cands[chosen["name"]], dict(candidates=rows, chosen=chosen["name"], reload_scale=scale,
+                                           bank_insertion=bank, k_tol_pcm=cfg.shuffle_screen_k_tol_pcm,
+                                           profile=cfg.shuffle_screen_profile)
+
+    def _pattern_power(self, in_core: dict, cycle: int, rods: dict, workdir: Path) -> tuple:
+        """k, σ and relative fission rate per driver assembly (driver mean = 1) of a candidate core."""
+        cfg = self.cfg
+        mats = self._build_per_assembly_mats(in_core, cycle)
+        if self._smeared_search:
+            mats = Smearer(self._base_mats_dict).smear(
+                mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
+        drivers = {mid for mid, e in in_core.items() if e.assembly_type in self._driver_types}
+        gpu = cfg.search_backend == "gpu"
+        prof = cfg.gpu_search_profile if gpu else cfg.shuffle_screen_profile
+        model = self._model(in_core, mats, prof, rods, smeared=self._smeared_search)
+        owner = {}
+        for m in model.geometry.get_all_materials().values():
+            asm = re.sub(r"_z\d+$", "", m.name or "")
+            if asm in drivers:
+                owner[m.id] = asm
+        tally = openmc.Tally(name="screen_assembly_fission")
+        tally.filters = [openmc.MaterialFilter(sorted(owner))]
+        tally.scores = ["fission"]
+        tally.estimator = "tracklength"
+        model.tallies.append(tally)
+        workdir.mkdir(parents=True, exist_ok=True)
+        sp_path = None
+        self._search_kind = "shuffle_screen"
+        t0 = time.time()
+        backend = "cpu"
+        if gpu:
+            from fuel_cycle.gpu_transport import GPUUnavailable, submit
+            xml = workdir / "xml"
+            model.export_to_xml(directory=str(xml))
+            try:
+                sp_path = workdir / "statepoint_gpu.h5"
+                res = submit(xml, self.run_dir / "gpu_spool", tallies="cell", statepoint_out=sp_path,
+                             timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name, cards=cfg.gpu_cards)
+                backend = f"gpu:{res['card']}"
+            except GPUUnavailable as e:
+                print(f"  WARNING: GPU screen transport unavailable ({e}); running it on the CPU")
+                sp_path = None
+                model = self._model(in_core, mats, cfg.shuffle_screen_profile, rods,
+                                    smeared=self._smeared_search)
+                model.tallies.append(tally)
+        if sp_path is None:
+            sp_path = model.run(cwd=str(workdir))
+        with openmc.StatePoint(str(sp_path)) as sp:
+            k = sp.keff
+            t = sp.get_tally(name="screen_assembly_fission")
+            ids = [int(b) for b in t.filters[0].bins]
+            vals = t.mean.ravel()
+        if self._timing:
+            self._timing["searches"].append({"kind": "shuffle_screen", "backend": backend, "warm": False,
+                                             "seconds": round(time.time() - t0, 1)})
+        per = {}
+        for i, v in zip(ids, vals):
+            per[owner[i]] = per.get(owner[i], 0.0) + float(v)
+        mean = sum(per.values()) / len(per)
+        return k.n, k.s, {a: v / mean for a, v in per.items()}
 
     def _search_reload(self, state: CycleState, cycle: int) -> tuple[float, Optional[float]]:
         """
@@ -1283,6 +1477,69 @@ class CycleRunner:
     @property
     def _smeared_search(self) -> bool:
         return bool(self.cfg.pin_level) and self.cfg.search_model == "smeared"
+
+    def _stuck_rod_check(self, state: CycleState, cycle: int, mats: dict) -> Optional[dict]:
+        """
+        T3.6: the BOC core with every rod_bank absorber fully in except one, which stays fully
+        withdrawn, for one representative rod of each 120-degree symmetry group of the bank's
+        slots (plus all rods in, for the bank worth).  The highest k is the stuck-rod case.
+        Search model (smeared copy for pin-level runs, corrected by the pin/smeared bias when
+        one has been measured).  Writes cycle_NNN/stuck_rod.json (reused on resume).
+        """
+        cfg = self.cfg
+        bank = self._bank_types
+        if not cfg.stuck_rod_check or not bank:
+            return None
+        cycle_dir = Path(self._cycle_dir(cycle))
+        out = cycle_dir / "stuck_rod.json"
+        if out.exists():
+            return json.loads(out.read_text())
+        slots = {f"{p.q},{p.r}": (p.q, p.r) for p in self._positions if p.type in bank}
+        type_at = {(p.q, p.r): p.type for p in self._positions if p.type in bank}
+        groups = symmetry_groups(slots)
+        work = cycle_dir / "stuck_rod"
+        rods_in = self._rods(1.0)
+        self._search_kind = "stuck_rod"
+        k_in, s_in, _ = self._search_keff(state.in_core, mats, rods_in, work / "all_in")
+        cases = []
+        for g in groups:
+            sid = g[0]
+            qr = slots[sid]
+            t = type_at[qr]
+            rods = dict(rods_in)
+            rods[absorber_universe(f"{t}_stuck")] = replace(rods[absorber_universe(t)], insertion=0.0)
+            self._stuck_slot = qr
+            try:
+                k, sd, _ = self._search_keff(state.in_core, mats, rods, work / f"stuck_{sid.replace(',', '_')}")
+            finally:
+                self._stuck_slot = None
+            cases.append({"slot": sid, "group": g, "type": t, "k": k, "k_sd": sd})
+            print(f"  stuck rod {t} at ({sid}) out, rest of the bank in: k = {k:.5f} ± {sd:.5f}")
+        worst = max(cases, key=lambda c: c["k"])
+        bias = self._search_bias(state)
+        k = worst["k"] + bias
+        margin = -(k - 1.0) / k * 1e5
+        margin_sd = worst["k_sd"] / k ** 2 * 1e5
+        rho_in = (k_in + bias - 1.0) / (k_in + bias)
+        doc = {
+            "cycle": cycle, "bank": bank, "uss": "at loadout insertion",
+            "model": "smeared" if self._smeared_search else "same",
+            "bias_pcm": bias * 1e5,
+            "bias_note": (None if not self._smeared_search or bias else
+                          "no pin/smeared bias measured yet (cycle 0): pin models read ~150-250 pcm "
+                          "higher, so this smeared margin is optimistic by about that much"),
+            "k_all_in": k_in + bias, "k_all_in_sd": s_in,
+            "cases": cases, "worst_slot": worst["slot"], "worst_group": worst["group"],
+            "k_stuck": k, "k_stuck_sd": worst["k_sd"],
+            "stuck_rod_worth_pcm": (rho_in - (k - 1.0) / k) * -1e5,
+            "margin_pcm": margin, "margin_sd_pcm": margin_sd,
+            "required_pcm": cfg.stuck_rod_margin_pcm,
+            "pass": bool(margin - 2.0 * margin_sd >= cfg.stuck_rod_margin_pcm),
+        }
+        out.write_text(json.dumps(doc, indent=1))
+        print(f"  T3.6 stuck rod: worst ({worst['slot']}) k = {k:.5f}, shutdown margin {margin:.0f} ± "
+              f"{margin_sd:.0f} pcm (need {cfg.stuck_rod_margin_pcm:.0f}): {'pass' if doc['pass'] else 'FAIL'}")
+        return doc
 
     def _search_bias(self, state: CycleState) -> float:
         """
@@ -1444,12 +1701,22 @@ if __name__ == "__main__":
                     help="transport statistics (default: standard)")
     ap.add_argument("--cycle-days", type=float,
                     help="irradiation days per cycle (default: the loadout's Triplett value)")
+    ap.add_argument("--first-cycle-days", type=float,
+                    help="irradiation days of cycle 0 only, a shorter startup cycle (default: the "
+                         "loadout's fuel_cycle.first_cycle_days, else --cycle-days)")
     ap.add_argument("--external-feed", choices=PU_VECTORS,
                     help="Pu vector for startup / shortfall TRU (default: the loadout's "
                          "fuel_cycle.external_feed, else reactor_grade)")
     ap.add_argument("--reload-mode", choices=RELOAD_MODES,
                     help="driver reload fabrication (default: the loadout's fuel_cycle.reload_mode, "
                          "else tru)")
+    ap.add_argument("--no-shuffle-screen", action="store_true",
+                    help="flatten: the plain sorted pattern instead of screening candidate patterns by "
+                         "transport (fuel_cycle.shuffle_screen in the loadout)")
+    ap.add_argument("--shuffle-screen-profile", default=None,
+                    help="RUN_PROFILES entry for the flatten screening transports (default shuffle_screen)")
+    ap.add_argument("--shuffle-screen-k-tol-pcm", type=float, default=None,
+                    help="flatten screening: candidates this close in k to the best are eligible (default 300)")
     ap.add_argument("--shuffle", choices=STRATEGIES,
                     help="loading pattern at each refuelling (default: the loadout's fuel_cycle.shuffle, "
                          "else in_place); fuel_cycle/shuffle.py")
@@ -1512,6 +1779,11 @@ if __name__ == "__main__":
                          "hold k = --rod-k-target (default: the loadout's fuel_cycle.rod_program)")
     ap.add_argument("--rod-k-target", type=float,
                     help="k-eff the bank holds (default: the loadout's fuel_cycle.rod_k_target, else 1.0)")
+    ap.add_argument("--stuck-rod-margin-pcm", type=float,
+                    help="T3.6 shutdown margin with the highest-worth bank rod stuck out (default: the "
+                         "loadout's fuel_cycle.stuck_rod_margin_pcm, else 1000)")
+    ap.add_argument("--no-stuck-rod", action="store_true",
+                    help="skip the BOC stuck-rod check (T3.6; ~4 search transports per cycle)")
     ap.add_argument("--max-step-days", type=float, default=60.0,
                     help="longest depletion step after the short leading steps (default: 60)")
     ap.add_argument("--pins", action="store_true", default=None,
@@ -1553,12 +1825,16 @@ if __name__ == "__main__":
     )
     cfg = CycleRunnerConfig(
         cycle_length_days=opts.cycle_days,
+        first_cycle_days=pick(opts.first_cycle_days, "first_cycle_days", None),
         profile=opts.profile,
         batch=BatchConfig.prism_breeder(blanket_cycles=opts.blanket_cycles),
         nfrc=NFRCConfig(external_feed=pick(opts.external_feed, "external_feed", "reactor_grade"),
                         recycle_u=not opts.no_recycle_u),
         reload_mode=pick(opts.reload_mode, "reload_mode", "tru"),
         shuffle=shuffle,
+        shuffle_screen=False if opts.no_shuffle_screen else bool(mission.get("shuffle_screen", True)),
+        shuffle_screen_profile=pick(opts.shuffle_screen_profile, "shuffle_screen_profile", "shuffle_screen"),
+        shuffle_screen_k_tol_pcm=pick(opts.shuffle_screen_k_tol_pcm, "shuffle_screen_k_tol_pcm", 300.0),
         enriched_u_feed=pick(opts.enriched_u_feed, "enriched_u_feed", "haleu"),
         search_reload=not opts.no_search,
         k_target=pick(opts.k_target, "k_target", 1.005),
@@ -1576,6 +1852,8 @@ if __name__ == "__main__":
         rod_program=rod_program,
         rod_bank=tuple(mission.get("rod_bank", ["control"])),
         rod_k_target=pick(opts.rod_k_target, "rod_k_target", 1.0),
+        stuck_rod_check=not opts.no_stuck_rod and mission.get("stuck_rod_check", True),
+        stuck_rod_margin_pcm=pick(opts.stuck_rod_margin_pcm, "stuck_rod_margin_pcm", 1000.0),
         reaction_rate_mode=rr_mode,
         flux_groups=flux_groups,
         flux_direct_nuclides=tuple(direct_nucs),

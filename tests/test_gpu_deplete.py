@@ -238,3 +238,43 @@ def test_collapse_is_flux_weighted_and_direct_rates_win(monkeypatch):
     assert got[2].tolist() == [2.0, 8.0]                     # Xe135: collapsed
     assert got[0].tolist() == [14.0, 9.0]                    # U238: capture collapsed, fission direct
     assert got[1].tolist() == [0.0, 0.0]
+
+
+def _timing_fake(tmp_path, **kw):
+    from collections import defaultdict
+    f = _fake(tmp_path, timing=defaultdict(float), solves=[], _bos_stale=False, **kw)
+    f._timed = types.MethodType(Op._timed, f)
+    return f
+
+
+def test_write_bos_data_skipped_after_zero_source_call(tmp_path, monkeypatch):
+    """A non-final rod step's closing call runs no transport: no statepoint copy, no companion
+    (the next step's own BOS solve writes that step's files)."""
+    sp = tmp_path / "last.h5"
+    sp.write_text("corrector")
+    launched = []
+    f = _timing_fake(tmp_path, _last_statepoint=sp)
+    f._launch_axial = launched.append
+    monkeypatch.chdir(tmp_path)
+    f._bos_stale = True
+    Op.write_bos_data(f, 3)
+    assert not (tmp_path / "openmc_simulation_n3.h5").exists() and launched == []
+    f._bos_stale = False
+    Op.write_bos_data(f, 3)
+    assert (tmp_path / "openmc_simulation_n3.h5").read_text() == "corrector" and launched == [3]
+    assert f.timing["bos_write"] >= 0.0
+
+
+def test_split_submit_accounts_for_all_of_submit(tmp_path):
+    f = _timing_fake(tmp_path)
+    rec = {}
+    res = {"wall_s": 700.0, "elapsed_s": 650.0,
+           "timing": {"prepare_s": 20.0, "wait_s": 710.0, "convert_s": 5.0}}
+    Op._split_submit(f, res, 740.0, rec)
+    assert rec == {"gpu_prepare": 20.0, "gpu_queue": 10.0, "gpu_container": 50.0,
+                   "gpu_transport": 650.0, "gpu_convert": 5.0, "gpu_other": 5.0}
+    assert sum(f.timing.values()) == pytest.approx(740.0)
+    # an older worker without elapsed_s / timing: everything lands in transport
+    f2, rec2 = _timing_fake(tmp_path), {}
+    Op._split_submit(f2, {"wall_s": 300.0}, 300.0, rec2)
+    assert rec2["gpu_transport"] == 300.0 and rec2["gpu_queue"] == 0.0

@@ -94,6 +94,11 @@ def running_containers() -> set[str]:
     return set(r.stdout.split())
 
 
+def _user_gid() -> int:
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_gid
+
+
 def container_name(job: Path) -> str:
     return "gpuq-" + job.name
 
@@ -112,7 +117,9 @@ def start(job: Path, use: list[dict]) -> bool:
     args = ["run", "-d", "--rm", "--name", container_name(job), *devices,
             "--cpuset-cpus", ",".join(c["cpus"] for c in use),
             "--cpuset-mems", ",".join(str(x) for x in sorted({c["node"] for c in use})),
-            "-u", f"{os.getuid()}:{os.getgid()}", "-v", f"{job}:/work", "-w", "/work",
+            # the user's own primary group, not getgid(): under `sg docker` that is docker, and a
+            # process whose gid differs from the dashboard's hides its /proc/<pid>/fdinfo (VRAM)
+            "-u", f"{os.getuid()}:{_user_gid()}", "-v", f"{job}:/work", "-w", "/work",
             "-v", f"{XS_DIR}:/xs:ro", "-e", f"OPENMC_CROSS_SECTIONS={XS_XML}",
             "-e", f"OMP_NUM_THREADS={HOST_THREADS}",
             image, "sh", "-c", f"{cmd} > openmc.log 2>&1; echo $? > exit_code"]

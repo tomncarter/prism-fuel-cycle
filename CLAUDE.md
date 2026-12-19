@@ -76,7 +76,14 @@ model at `search_profile`. Each continued step does a fresh BOS transport at the
 (`_FreshRestartCECM`). The reload search then targets `k_target` **with the bank out**, so 1.03 = excess
 the bank holds. Writes `cycle_NNN/rod_program.json`; records `rod_insertion` (per step) and
 `boec_search_keff` (BOC search k at the chosen position, which the pin/smeared bias uses with rods in).
-B4C is not depleted. Needs pinned absorbers: `prism_<mission>_k103_rods.json` (all seven missions)
+B4C is not depleted.
+Stuck-rod check (T3.6, 2026-12-19; `stuck_rod_check`/`stuck_rod_margin_pcm` in the loadout's `fuel_cycle`, `--no-stuck-rod`,
+`--stuck-rod-margin-pcm`, default 1000 pcm, assumed): at every BOC the runner puts the whole bank in except one rod held
+out (its own universe `u_absorber_<type>_stuck`, `CycleRunner._stuck_slot`), one rod per 120° group (3 for the 9-rod
+bank) plus all-in, on the search model with the pin/smeared bias; writes `cycle_NNN/stuck_rod.json` and the cycle
+record's `stuck_rod_*`/`bank_in_k`. `loading_check` runs it too and reports `k_stuck_rod_max`, the highest bank-out
+BOC k that keeps the margin (`stuck_rod_ok` per length). Reload targets (2026-12-19): reactor-Pu 1.04, HALEU
+once-through 1.055, HALEU→EG24 1.06 (k_max +0.01); the other missions stay at 1.03. Needs pinned absorbers: `prism_<mission>_k103_rods.json` (all seven missions)
 (rod programme + `low_leakage` shuffle on). Depletable fuel materials get fixed ids
 (`_pin_material_ids`: reuse the cycle's `materials.xml`, else 1 000 000 + sorted name index) so a resumed
 cycle matches `depletion_results.h5` (before 2026-12-08, resuming a cycle that wasn't a process's first
@@ -96,8 +103,11 @@ Run dirs must sit directly under `runs/` (`runs/loading_check__<loadout>__<backe
 Missions (`missions.json`): UNF recycle, breakeven, breeder, weapons-Pu, reactor-Pu disposition
 (`prism_reactor_pu*`: UNF-recycle burner core fed RG-Pu), HALEU once-through (`prism_haleu_once_k103`)
 and HALEU→EG24 (`prism_haleu_eg24_k103`). A loadout's `"fuel_cycle"` block (`external_feed`,
-`reload_mode`, `k_target`, `k_max`) sets the cycle_runner defaults, so the feed no longer has to be
-passed by hand; CLI flags still override. `reload_mode` (`RELOAD_MODES` in `cycle_runner.py`):
+`reload_mode`, `k_target`, `k_max`, `first_cycle_days`) sets the cycle_runner defaults, so the feed no
+longer has to be passed by hand; CLI flags still override. `first_cycle_days` (`--first-cycle-days`, 2026-12-19)
+shortens cycle 0 only: the all-fresh startup core can't carry a full cycle's excess under the bank (loading_check);
+the `*_k103_rods` loadouts set it from each check's longest bank-out cycle (UNF: none; reactor-Pu: pending). Each
+cycle record keeps its `cycle_days`. `reload_mode` (`RELOAD_MODES` in `cycle_runner.py`):
 `tru` (default; TRU/HM = startup × scale, recovered TRU then external feed), `haleu_once_through`
 (no reprocessing — discharges go to the `stored` ledger; HALEU fraction of the U matrix = startup ×
 scale), `haleu_to_tru` (all recovered TRU + recovered U, HALEU tops up: knob x ≤ 1 uses x of the TRU,
@@ -105,11 +115,24 @@ x > 1 adds HALEU fraction (x−1) × startup). Each launch writes `run_config.js
 finished cycle `cycle_NNN/timing.json` (since 2026-12-16): wall time per phase (build, depletion, rod_search,
 reload_search, eoc_and_refuel, fabrication), every search transport (kind, backend, warm, s), and per-step
 rod-search/depletion seconds; `notebooks/01_timing_and_cost.ipynb` reads it (older cycles are estimated).
+GPU depletion (since 2026-12-18) also records `depletion_detail` (per cycle and per step: operator_init, export,
+gpu_prepare/queue/container/transport/convert, inject, rate_collapse, bos_write, axial_prepare/launch/wait,
+cram_and_other) and `depletion_solves` (the same per transport). Before that date each non-final rod step's closing
+call re-wrote the next step's statepoint from the corrector and waited ~11 min for a throwaway axial companion.
 
 Loading patterns (`fuel_cycle/shuffle.py`; `--shuffle` or `fuel_cycle.shuffle` in the loadout; run dir
 gets `__sh-<strategy>`): `in_place` (default, old behaviour), `out_in`, `low_leakage` (each zone's oldest
 batch on the zone edge, the rest as `flatten`), `flatten` (most reactive into the slots with the least
 power last cycle). Drivers only, never across inner/outer, whole 120° symmetry groups at a time.
+Since 2026-12-19 `flatten` **screens candidate patterns by transport** (`CycleRunner._screen_patterns`): in_place,
+low_leakage, sorted flatten and two scattered flattens (`shuffle.candidate_plans`; `scatter` penalises reactive
+neighbours) each get one search-model transport (profile `shuffle_screen`, 2M histories; GPU with `search_backend` gpu),
+fresh drivers at the last reload scale, bank at last BOC; the lowest peak driver power (120°-group mean) within
+`shuffle_screen_k_tol_pcm` (300) of the most reactive wins (`shuffle.json["screen"]`). Why: sorted flatten clusters
+fresh fuel (52 % of fresh drivers' neighbours fresh vs 13 % in place) and peaked at 1.55 × driver mean vs 1.35 in place
+(breakeven k103, 20 cycles); a fitted local power predictor ranked the strategies backwards, so no predictor.
+`--no-shuffle-screen` = old behaviour; states from before keep it on resume (`CycleState.shuffle_screen`). The old
+sorted run is `runs/prism_breakeven_k103__cycles__sh-flatten__cycle`, the screened one `...__sh-flatten-screen__cycle`.
 New runs deal startup ages per symmetry group (`symmetric_stagger`), so they differ from pre-2026-12-04
 runs even in place. Each refuelling writes `cycle_NNN/shuffle.json`; each cycle writes
 `cycle_NNN/positions.json` (assembly → slot), which `burnup_map`/`article_figures` use because material
@@ -184,7 +207,7 @@ nohup python3 status_dashboard.py --serve --host 0.0.0.0 > logs/status_dashboard
 ```
 Shows NUMA load, a tile per Intel GPU (xe sysfs/hwmon + DRM fdinfo: busy %, MHz, W vs cap, temps, fan,
 throttle reasons, VRAM and the container using it), running containers + log tails, and every run's progress/ETA, k/CR/burnup history
-and T-test chips (T1.1, T1.2, T1.4, T2.1, T2.2, T5.1, T7.1, T7.4). Burnup tests read
+and T-test chips (T1.1, T1.2, T1.4, T2.1, T2.2, T3.6, T5.1, T7.1, T7.4). Burnup tests read
 `runs/<run>/burnup/burnup_summary.json` (written by `burnup_map.write_tables`). Rod-programme runs: T1.1
 checks BOEC k against the rod target, plus a bank-insertion chart. Controls (serve mode): **Stop** on
 running containers (`docker stop -t 30`; `jobq-<id>` containers go through `jobq.py cancel --kill`),
@@ -198,10 +221,10 @@ JupyterLab (always on, port 8888): `deploy/prism-jupyter.service` runs `jupyter 
 `prism-openmc` image as you (repo at `/work`, XS/chain mounted, 4 threads, not NUMA-pinned). Token in
 `~/.config/prism-jupyter/env`; install steps in the unit file. The dashboard header links to it
 (`--jupyter-port 0` drops the link) and `jobs()`/`containers()` skip the `prism-jupyter` container, so
-jobq never counts it as a job. Notebooks (`notebooks/00_run_catalog` … `07_pin_level_runs`: catalog,
+jobq never counts it as a job. Notebooks (`notebooks/00_run_catalog` … `08_blanket_breeding`: catalog,
 timing and cost, cycle trajectories, GPU vs CPU, burnup/power hex maps, inventories, spectra, pin-level runs vs
-their smeared twins: search bias, axial zones and peaking) are plotly +
-ipywidgets over `analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`), reading run dirs directly. They are
+their smeared twins: search bias, axial zones and peaking; `08_blanket_breeding`: per-run blanket fissile gain, Pu grade, residence, axial) are plotly +
+ipywidgets over `analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`, `breeding`), reading run dirs directly. They are
 generated by `notebooks/_build.py` (edit there; `--execute` smoke-tests them), outputs cleared.
 
 Job queue (host Python, stdlib only): starts queued `run_openmc.sh` jobs on free NUMA nodes. A node is

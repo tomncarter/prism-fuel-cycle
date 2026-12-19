@@ -1,6 +1,6 @@
 {
   "name": "prism_reactor_pu_rods",
-  "description": "Copy of prism_reactor_pu_k103 with pinned, movable control and ultimate-shutdown absorbers (assumed designs). The rod programme moves the 9-assembly control bank each depletion step to hold k = 1; reload searches target k = 1.03 with the bank out. Low-leakage shuffling. PRISM Reactor-grade Pu Disposition (project mission): burns down a separated civil (reactor-grade) Pu stockpile. Burner core = the UNF Recycle core of Triplett 2012 (Fig. 8 / Table III: 84 inner + 108 outer drivers, no blankets, 12-month cycle, anl_abr_driver pins), fed with reactor-grade Pu (no minor actinides) instead of LWR TRU, at startup and for every reload shortfall. Pu/HM starts at the UNF Recycle 18.9/22.7 split scaled by 0.9 and is set by fuel_cycle.loading_search.",
+  "description": "Copy of prism_reactor_pu_k103 with pinned, movable control and ultimate-shutdown absorbers (assumed designs). The rod programme moves the 9-assembly control bank each depletion step to hold k = 1; reload searches target k = 1.04 with the bank out (raised from 1.03 on 2026-12-19: the 1.03 rod-programme runs ran the bank out before EOC every cycle; the file name keeps k103). Low-leakage shuffling. PRISM Reactor-grade Pu Disposition (project mission): burns down a separated civil (reactor-grade) Pu stockpile. Burner core = the UNF Recycle core of Triplett 2012 (Fig. 8 / Table III: 84 inner + 108 outer drivers, no blankets, 12-month cycle, anl_abr_driver pins), fed with reactor-grade Pu (no minor actinides) instead of LWR TRU, at startup and for every reload shortfall. Pu/HM starts at the UNF Recycle 18.9/22.7 split scaled by 0.9 and is set by fuel_cycle.loading_search.",
   "source": "Project design on the Triplett, Loewen & Dooies, Nucl. Technol. 178 (2012) 186 UNF Recycle core",
   "cycle_length_days": 365,
   "active_height_cm": 66.0,
@@ -164,8 +164,8 @@
   "fuel_cycle": {
     "reload_mode": "tru",
     "external_feed": "reactor_grade",
-    "k_target": 1.03,
-    "k_max": 1.04,
+    "k_target": 1.04,
+    "k_max": 1.05,
     "rod_program": true,
     "rod_bank": [
       "control"

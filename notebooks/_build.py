@@ -9,7 +9,7 @@ Styler/DataFrame rendered to HTML.  It does not use nbconvert: nbclient 0.11 wai
 cell timeout whenever an ipywidgets Output (w.interact) carries a large plotly figure (hex maps;
 the kernel itself goes idle at once, so JupyterLab is unaffected), i.e. 20 min per such cell.
 
-Shared code lives in analysis/ (runs, timing, compare, maps, style, pins); keep notebook cells thin.
+Shared code lives in analysis/ (runs, timing, compare, maps, style, pins, breeding); keep notebook cells thin.
 """
 from __future__ import annotations
 
@@ -1083,6 +1083,204 @@ fig.show()
 """),
 ]
 
+
+# --------------------------------------------------------------------------- 08
+NOTEBOOKS["08_blanket_breeding.ipynb"] = [
+("md", """
+# 08 — Blanket breeding
+
+How the blankets of a cycle run bred, from each assembly's own materials in `depletion_results.h5`
+(`analysis/breeding.py`).  Fissile = U233 + U235 + Pu239 + Pu241; net change = production − destruction
+(in a blanket nearly all production).  Pu grade by Pu240/Pu: weapons < 7 %, fuel 7–18 %, reactor ≥ 18 %.
+
+* **Zone balance**: net fissile change per cycle in the drivers and each blanket zone — drivers lose,
+  blankets gain; the sum is the core's net breeding.
+* **Core map**: any per-assembly metric for one cycle (blankets only; drivers grey).
+* **Through a cycle**: blanket fissile and Pu240/Pu step by step.
+* **Over residence**: each blanket's Pu/HM and grade by cycles in core; discharged blankets.
+* **Axial**: Pu/HM by axial zone (`__z5` runs).
+* **Across runs**: blanket fissile gain per year side by side.
+"""),
+("code", SETUP + "\nfrom analysis import breeding"),
+("code", """
+cat = runs.list_runs(kinds=("cycle",))
+have = [r for r in cat["run"] if breeding.has_blankets(r)]
+pref = [r for r in have if "__pins__z5" in r and "__gpudep" in r] or have
+run_w = w.Dropdown(options=have, value=pref[0] if pref else None, layout=w.Layout(width="90%"), description="run")
+display(run_w)
+print(f"{len(have)} cycle runs with blankets (UNF recycle and reactor-Pu cores have none)")
+"""),
+("md", "Re-run from here after changing the run."),
+("code", """
+RUN = run_w.value
+asm = breeding.assembly_table(RUN)
+zt = breeding.zone_totals(RUN)
+rec = runs.cycle_records(RUN)
+cycles = sorted(asm["cycle"].unique())
+fin = breeding.finished_cycles(RUN)
+done = [c for c in cycles if c in fin] or cycles
+print(f"{RUN}: cycles {cycles[0]}–{cycles[-1]}, {asm['assembly'].nunique()} blanket assemblies"
+      + "".join(f"; cycle {c} in progress (EOC = latest saved step)" for c in cycles if c not in fin))
+"""),
+("md", """
+## Zone balance: who makes and who burns fissile
+Net fissile change per cycle by zone (kg).  The black line is the core total; positive = the core
+bred more fissile than it burned.  The table adds kg per year and the conversion ratio of the cycle record.
+"""),
+("code", """
+ZONES = ["inner_fuel", "outer_fuel", "internal_blanket", "radial_blanket"]
+colors = style.series_colors(ZONES)
+fig = go.Figure()
+for zn in ZONES:
+    d = zt[zt["assembly_type"] == zn]
+    if not d.empty:
+        fig.add_bar(x=d["cycle"], y=d["fissile_gain_kg"], name=zn, marker_color=colors[zn],
+                    hovertemplate=zn + "<br>cycle %{x}: %{y:+.1f} kg<extra></extra>")
+net = zt.groupby("cycle")["fissile_gain_kg"].sum()
+fig.add_scatter(x=net.index, y=net.values, mode="lines+markers", name="core net", line=dict(color=style.INK),
+                marker=dict(color=style.INK), hovertemplate="core net, cycle %{x}: %{y:+.1f} kg<extra></extra>")
+fig.update_layout(barmode="relative", title=f"{RUN}<br>net fissile change per cycle", xaxis_title="cycle",
+                  yaxis_title="kg fissile", xaxis=dict(dtick=1), height=480)
+style.legend_below(fig)
+fig.show()
+tab = zt.pivot_table(index="cycle", columns="assembly_type", values="fissile_gain_kg_per_yr").round(1)
+tab.columns = [f"{c} kg/yr" for c in tab.columns]
+tab["blankets kg/yr"] = tab[[c for c in tab.columns if "blanket" in c]].sum(axis=1)
+tab["core net kg/yr"] = zt.groupby("cycle")["fissile_gain_kg_per_yr"].sum().round(1)
+tab["cycle days"] = zt.groupby("cycle")["cycle_days"].first().round(0)
+if not rec.empty:
+    tab["CR (record)"] = rec.set_index("cycle")["conversion_ratio"].round(3)
+tab
+"""),
+("md", "## Core map: one cycle, per blanket assembly"),
+("code", """
+METRIC = {"fissile_gain_kg": "fissile gained this cycle (kg)", "pu_hm_eoc_pct": "Pu/HM at EOC (%)",
+          "pu240_pu_eoc_pct": "Pu240/Pu at EOC (%)", "fissile_eoc_kg": "fissile at EOC (kg)",
+          "fissile_gain_kg_per_yr": "fissile gain rate (kg/yr)", "cycles_in_core": "cycles in core"}
+if "burnup_mwd_kg" in asm:
+    METRIC["burnup_mwd_kg"] = "burnup (MWd/kg HM)"
+
+def core_map(cycle, metric):
+    d = asm[asm["cycle"] == cycle].copy()
+    fig = maps.hex_map(d, metric, METRIC[metric], vmin=0.0, vmax=float(asm[metric].max()),
+                       title=f"{RUN}<br>cycle {cycle}: {METRIC[metric]}")
+    fig.show()
+
+w.interact(core_map, cycle=w.Dropdown(options=cycles, value=done[-1]), metric=w.Dropdown(options={v: k for k, v in METRIC.items()}));
+"""),
+("md", """
+## Through a cycle
+Blanket fissile mass and Pu quality step by step (`depletion_results.h5`, all assemblies of each zone).
+"""),
+("code", """
+NUCS = list(breeding.FISSILE) + ["Pu238", "Pu240", "Pu242"]
+inv = runs.inventory(RUN, NUCS, by="zone")
+inv = inv[inv["zone"].isin(breeding.BLANKET_TYPES)]
+
+def through(cycle):
+    d = inv[inv["cycle"] == cycle]
+    fis = d[d["nuclide"].isin(breeding.FISSILE)].groupby(["zone", "time_days"], as_index=False)["kg"].sum()
+    pu = d[d["nuclide"].str.startswith("Pu")].pivot_table(index=["zone", "time_days"], columns="nuclide", values="kg")
+    g240 = (100 * pu["Pu240"] / pu.sum(axis=1)).rename("pu240").reset_index()
+    fig = make_subplots(rows=1, cols=2, subplot_titles=("fissile (kg)", "Pu240 / Pu (%)"))
+    for zn in breeding.BLANKET_TYPES:
+        c = colors[zn]
+        a, b = fis[fis["zone"] == zn], g240[g240["zone"] == zn]
+        fig.add_scatter(x=a["time_days"], y=a["kg"], mode="lines+markers", name=zn, line=dict(color=c),
+                        marker=dict(color=c), row=1, col=1)
+        fig.add_scatter(x=b["time_days"], y=b["pu240"], mode="lines+markers", name=zn, line=dict(color=c),
+                        marker=dict(color=c), showlegend=False, row=1, col=2)
+    fig.add_hline(y=7, line=dict(color=style.MUTED, dash="dot"), row=1, col=2,
+                  annotation_text="7 %: weapons-grade limit", annotation_font_color=style.MUTED)
+    fig.update_xaxes(title_text="days into cycle")
+    fig.update_layout(title=f"cycle {cycle}: blankets through the cycle", height=460)
+    style.legend_below(fig, y=-0.25)
+    fig.show()
+
+w.interact(through, cycle=w.Dropdown(options=cycles, value=done[-1]));
+"""),
+("md", """
+## Over residence: buildup per assembly, and what the discharged blankets carry
+One dot per blanket per cycle: Pu/HM and Pu240/Pu at EOC against cycles in core.  The table lists
+blankets discharged after a cycle (`burnup/burnup.parquet`; run `fuel_cycle.burnup_map` if missing).
+"""),
+("code", """
+fig = make_subplots(rows=1, cols=2, subplot_titles=("Pu/HM at EOC (%)", "Pu240/Pu at EOC (%)"))
+for zn in breeding.BLANKET_TYPES:
+    d = asm[asm["assembly_type"] == zn]
+    x = d["cycles_in_core"] + np.random.default_rng(0).uniform(-0.12, 0.12, len(d))
+    hover = d["assembly"] + "<br>cycle " + d["cycle"].astype(str)
+    for col, m in ((1, "pu_hm_eoc_pct"), (2, "pu240_pu_eoc_pct")):
+        fig.add_scatter(x=x, y=d[m], mode="markers", name=zn, showlegend=col == 1, text=hover,
+                        marker=dict(color=colors[zn], size=7, opacity=0.75),
+                        hovertemplate="%{text}<br>%{y:.2f} %<extra></extra>", row=1, col=col)
+fig.add_hline(y=7, line=dict(color=style.MUTED, dash="dot"), row=1, col=2)
+fig.update_xaxes(title_text="cycles in core", dtick=1)
+fig.update_layout(height=460, title=f"{RUN}: blanket buildup with residence")
+style.legend_below(fig, y=-0.25)
+fig.show()
+if "discharged" in asm and asm["discharged"].fillna(False).any():
+    dis = asm[asm["discharged"].fillna(False).astype(bool)]
+    cols = ["cycle", "assembly", "assembly_type", "cycles_in_core", "hm_eoc_kg", "pu_eoc_kg", "fissile_eoc_kg",
+            "pu_hm_eoc_pct", "pu240_pu_eoc_pct", "pu_grade_eoc"]
+    display(Markdown(f"**{len(dis)} blankets discharged**, {dis['pu_eoc_kg'].sum():.1f} kg Pu in total"))
+    display(dis[cols].round(3).sort_values(["cycle", "assembly"]).reset_index(drop=True))
+else:
+    display(Markdown("No blanket discharged yet (or no burnup table)."))
+"""),
+("md", """
+## Axial: where along the blanket the Pu is bred
+Pu/HM by axial zone at EOC, mean over each blanket zone (zone 0 = bottom).  Needs axial zones (`__z5`).
+"""),
+("code", """
+def axial(cycle):
+    ax = breeding.axial_table(RUN, cycle)
+    if ax.empty or ax["zone"].nunique() < 2:
+        print("single axial zone: no axial detail in this run")
+        return
+    m = ax.groupby(["assembly_type", "zone"], as_index=False)[["pu_hm_eoc_pct", "fissile_gain_kg"]].mean()
+    fig = make_subplots(rows=1, cols=2, shared_yaxes=True,
+                        subplot_titles=("Pu/HM at EOC (%)", "fissile gained this cycle per zone (kg)"))
+    for zn in breeding.BLANKET_TYPES:
+        d = m[m["assembly_type"] == zn]
+        for col, v in ((1, "pu_hm_eoc_pct"), (2, "fissile_gain_kg")):
+            fig.add_scatter(x=d[v], y=d["zone"], mode="lines+markers", name=zn, showlegend=col == 1,
+                            line=dict(color=colors[zn]), marker=dict(color=colors[zn]), row=1, col=col)
+    fig.update_yaxes(title_text="axial zone (0 = bottom)", dtick=1, row=1, col=1)
+    fig.update_layout(title=f"cycle {cycle}: blanket axial breeding", height=440)
+    style.legend_below(fig, y=-0.22)
+    fig.show()
+
+w.interact(axial, cycle=w.Dropdown(options=cycles, value=done[-1]));
+"""),
+("md", """
+## Across runs
+Blanket fissile gain per year (internal + radial) cycle by cycle for any runs with blankets: missions,
+pins vs smeared, GPU vs CPU.  Loads each run once (a few seconds each).
+"""),
+("code", """
+pick = w.SelectMultiple(options=have, value=tuple(pref[:1] + [r for r in have if r.endswith("__rods__cycle")][:3]),
+                        rows=min(12, len(have)), layout=w.Layout(width="90%"), description="runs")
+display(pick)
+"""),
+("code", """
+tot = pd.concat([breeding.zone_totals(r) for r in pick.value], ignore_index=True)
+tot = tot[tot["complete"]]                                   # finished cycles only
+bl = tot[tot["assembly_type"].isin(breeding.BLANKET_TYPES)].groupby(["run", "cycle"], as_index=False)["fissile_gain_kg_per_yr"].sum()
+core = tot.groupby(["run", "cycle"], as_index=False)["fissile_gain_kg_per_yr"].sum()
+fig = make_subplots(rows=1, cols=2, subplot_titles=("blanket fissile gain (kg/yr)", "core net fissile change (kg/yr)"))
+rc = style.series_colors(list(pick.value))
+for r in pick.value:
+    for col, d in ((1, bl), (2, core)):
+        s = d[d["run"] == r]
+        fig.add_scatter(x=s["cycle"], y=s["fissile_gain_kg_per_yr"], mode="lines+markers", name=r, showlegend=col == 1,
+                        line=dict(color=rc[r]), marker=dict(color=rc[r]), row=1, col=col)
+fig.update_xaxes(title_text="cycle", dtick=1)
+fig.update_layout(height=480)
+style.legend_below(fig, y=-0.3)
+fig.show()
+"""),
+]
 
 def main(execute: bool) -> None:
     for old in ("01_criticality.ipynb", "02_breeding.ipynb", "03_flux_spectra.ipynb", "04_leakage.ipynb",

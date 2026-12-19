@@ -1,6 +1,6 @@
 {
   "name": "prism_haleu_eg24_rods",
-  "description": "Copy of prism_haleu_eg24_k103 with pinned, movable control and ultimate-shutdown absorbers (assumed designs). The rod programme moves the 9-assembly control bank each depletion step to hold k = 1; reload searches target k = 1.03 with the bank out. Low-leakage shuffling. HALEU-to-EG24 mission: HALEU startup, then continuous U/TRU recycle; each reload takes all the recovered TRU (and recovered U) and HALEU tops up the U matrix until the bred TRU carries the core. Core: PRISM HALEU startup core: U-10Zr drivers, no Pu, at the searched 0.793/0.207 HALEU/DU blend (15.7% U-235, BOC k = 1.031 +/- 0.001, quick profile; ceiling 19.75%). Triplett breakeven geometry (Fig. 8 rods, USS, GEMs, source, notches; 23-month cycle; active height 106.7 cm), but the 42 internal blankets are drivers: a fresh-HALEU core with internal blankets would need about 24% U-235, above the HALEU limit. Inner fuel = rings 0-4, outer = rings 5-7; one enrichment, so inner/outer only name zones. Radial blanket = ring 8 minus corners (42), DU. Pin designs (ANL-AFCI-202): drivers anl_sprism_driver, blankets anl_blanket. Search the enrichment with fuel_cycle.loading_search (u_fissile knob).",
+  "description": "Copy of prism_haleu_eg24_k103 with pinned, movable control and ultimate-shutdown absorbers (assumed designs). The rod programme moves the 9-assembly control bank each depletion step to hold k = 1; reload searches target k = 1.06 with the bank out (raised from 1.03 on 2026-12-19: the 1.03 rod-programme runs ran the bank out before EOC every cycle; the file name keeps k103). Low-leakage shuffling. HALEU-to-EG24 mission: HALEU startup, then continuous U/TRU recycle; each reload takes all the recovered TRU (and recovered U) and HALEU tops up the U matrix until the bred TRU carries the core. Core: PRISM HALEU startup core: U-10Zr drivers, no Pu, at the searched 0.793/0.207 HALEU/DU blend (15.7% U-235, BOC k = 1.031 +/- 0.001, quick profile; ceiling 19.75%). Triplett breakeven geometry (Fig. 8 rods, USS, GEMs, source, notches; 23-month cycle; active height 106.7 cm), but the 42 internal blankets are drivers: a fresh-HALEU core with internal blankets would need about 24% U-235, above the HALEU limit. Inner fuel = rings 0-4, outer = rings 5-7; one enrichment, so inner/outer only name zones. Radial blanket = ring 8 minus corners (42), DU. Pin designs (ANL-AFCI-202): drivers anl_sprism_driver, blankets anl_blanket. Search the enrichment with fuel_cycle.loading_search (u_fissile knob).",
   "source": "Project design. Geometry from Triplett, Loewen & Dooies, Nucl. Technol. 178 (2012) 186, Fig. 8 / Table III; HALEU vector from materials U_VECTORS['haleu']",
   "cycle_length_days": 700,
   "active_height_cm": 106.7,
@@ -194,8 +194,9 @@
   "fuel_cycle": {
     "reload_mode": "haleu_to_tru",
     "external_feed": "reactor_grade",
-    "k_target": 1.03,
-    "k_max": 1.04,
+    "k_target": 1.06,
+    "k_max": 1.07,
+    "first_cycle_days": 380,
     "rod_program": true,
     "rod_bank": [
       "control"

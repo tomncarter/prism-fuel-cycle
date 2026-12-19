@@ -155,6 +155,7 @@ def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out
     root = repo_root()
     if not worker_alive(root):
         raise GPUUnavailable("no GPU worker (gpuq.py) heartbeat")
+    t_prep = time.time()
     job = spool / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     prepare_job(Path(xml_dir), job, source, write_source=source_out is not None, tallies=tallies)
     # the container writes as root and gpuq.py runs as the user: let it write its results here
@@ -173,6 +174,7 @@ def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out
         if not (job / "claim").exists() and not worker_alive(root):
             raise GPUUnavailable("GPU worker heartbeat lost before the job was claimed")
         time.sleep(poll_s)
+    t_done = time.time()
     res = json.loads(res_path.read_text())
     if res.get("exit") != 0 or res.get("k") is None:
         raise GPUUnavailable(f"GPU job {job.name} failed (exit {res.get('exit')}); see {job}/openmc.log")
@@ -186,6 +188,11 @@ def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out
             raise GPUUnavailable(f"GPU job {job.name} wrote no statepoint")
         statepoint_to_v015(sps[-1], Path(statepoint_out))
     res["job"] = job.name
+    # where the time went (s): prepare = XML/source conversion into the spool; wait = job.json
+    # written -> result.json seen (gpuq's wall_s of it is claim -> finish, elapsed_s the fork's
+    # own "Total time elapsed"); convert = source/statepoint back to 0.15
+    res["timing"] = {"prepare_s": round(t0 - t_prep, 2), "wait_s": round(t_done - t0, 2),
+                     "convert_s": round(time.time() - t_done, 2)}
     shutil.rmtree(job, ignore_errors=True)   # failed jobs are kept for their logs
     return res
 

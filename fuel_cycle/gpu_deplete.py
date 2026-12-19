@@ -33,6 +33,15 @@ Accuracy (2026-12-15, breakeven_k103, one 700-day cycle, CPU): pure flux mode ov
 capture by 9% (no unresolved-resonance self-shielding); hybrid with fission + (n,gamma) for
 12 actinides matches direct within 0.3% in every tracked actinide except Np237 (+1.2%, U238
 (n,2n) collapsed), hence (n,2n) in the default direct reactions.
+
+A zero-source-rate call (the integrator's closing call when final_step=False: every step of a
+rod-programme cycle but the last) runs no transport, so the write_bos_data after it is skipped:
+it used to copy the corrector's (midpoint) statepoint as the next step's and run a CPU axial
+companion on it that finalize() then waited for (~11 min per step on pins+z5), both overwritten
+by the next step's own solve (found 2026-12-18 from jobq #35's log).
+
+Sub-phase timing: `timing` ({phase: seconds}) and `solves` (one dict per operator call) say where
+the depletion time goes; cycle_runner writes them into timing.json (depletion_detail).
 """
 from __future__ import annotations
 
@@ -42,6 +51,8 @@ import os
 import shutil
 import subprocess
 import time
+from collections import defaultdict
+from contextlib import contextmanager
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
@@ -215,6 +226,20 @@ class GPUCoupledOperator(CoupledOperator):
         self.axial_settings = dict(axial_settings) if axial_settings else None
         self._axial_pending: Optional[Path] = None     # last GPU solve's inputs, trimmed to power_axial
         self._axial_running: Optional[tuple] = None    # (Popen, dir, output path, start time, log file)
+        self._bos_stale = False                        # last call ran no transport (zero source rate)
+        self.timing: dict = defaultdict(float)         # sub-phase -> wall seconds (see _timed)
+        self.solves: list[dict] = []                   # per transport: where its wall time went
+
+    @contextmanager
+    def _timed(self, phase: str, into: Optional[dict] = None):
+        t0 = time.time()
+        try:
+            yield
+        finally:
+            dt = time.time() - t0
+            self.timing[phase] += dt
+            if into is not None:
+                into[phase] = round(into.get(phase, 0.0) + dt, 2)
 
     # ------------------------------------------------------------ inputs
 
@@ -294,32 +319,64 @@ class GPUCoupledOperator(CoupledOperator):
     def _gpu_solve(self) -> Optional[tuple]:
         """Run the current state on a GPU; return (keff, statepoint path) or None (CPU fallback)."""
         n = self._n_calls
+        rec = {"call": n}
+        self.solves.append(rec)
         xml = self.workdir / f"gpu_step_{n:03d}"
-        if xml.exists():
-            shutil.rmtree(xml)
-        self.model.export_to_xml(directory=str(xml))
-        written = self._materials_xml(xml / "materials.xml")
-        self._axial_pending = self._prepare_axial(xml)
-        self._tallies_xml(xml / "tallies.xml")
-        warm = self.source_path is not None and self.source_path.exists()
-        self._settings_xml(xml / "settings.xml", warm)
+        with self._timed("export", rec):
+            if xml.exists():
+                shutil.rmtree(xml)
+            self.model.export_to_xml(directory=str(xml))
+            written = self._materials_xml(xml / "materials.xml")
+        with self._timed("axial_prepare", rec):
+            self._axial_pending = self._prepare_axial(xml)
+        with self._timed("export", rec):
+            self._tallies_xml(xml / "tallies.xml")
+            warm = self.source_path is not None and self.source_path.exists()
+            self._settings_xml(xml / "settings.xml", warm)
         sp_path = xml / "statepoint.h5"
+        t_submit = time.time()
         try:
             res = submit(xml, self.spool, source=self.source_path if warm else None,
                          source_out=self.source_path, timeout_s=self.timeout_s, label=self.label,
                          tallies="cell", statepoint_out=sp_path, cards=self.cards)
         except GPUUnavailable as e:
+            self.timing["gpu_failed"] += time.time() - t_submit
+            rec["gpu_failed"] = round(time.time() - t_submit, 2)
             print(f"  WARNING: GPU depletion transport unavailable ({e}); running it on the CPU")
             self._discard_axial()      # the CPU statepoint has power_axial itself
             return None
-        self._inject(sp_path, written)
-        kept = self.workdir / "last_statepoint.h5"     # for write_bos_data; the rest is scratch
-        os.replace(sp_path, kept)
-        shutil.rmtree(xml, ignore_errors=True)
+        self._split_submit(res, time.time() - t_submit, rec)
+        with self._timed("inject", rec):
+            self._inject(sp_path, written)
+            kept = self.workdir / "last_statepoint.h5"     # for write_bos_data; the rest is scratch
+            os.replace(sp_path, kept)
+            shutil.rmtree(xml, ignore_errors=True)
+        rec.update(warm=warm, card=res["card"])
         self.backends.append(f"gpu:{res['card']}" + (" (warm)" if warm else ""))
         print(f"  [gpu {res['card']}] k = {res['k']:.5f} ± {res['k_sd']:.5f}"
-              f"{' (warm start)' if warm else ''}, {res.get('wall_s')} s")
+              f"{' (warm start)' if warm else ''}, {res.get('wall_s')} s"
+              f" [export {rec.get('export', 0):.0f} s, spool {rec.get('gpu_prepare', 0):.0f} s,"
+              f" queue {rec.get('gpu_queue', 0):.0f} s, container {rec.get('gpu_container', 0):.0f} s,"
+              f" convert {rec.get('gpu_convert', 0):.0f} s]")
         return ufloat(res["k"], res["k_sd"]), kept
+
+    def _split_submit(self, res: dict, total: float, rec: dict) -> None:
+        """Split submit()'s wall time: gpu_prepare (spool conversion), gpu_queue (waiting for a
+        card + result polling), gpu_container (docker/MPI start and teardown around the fork's own
+        run), gpu_transport (the fork's Total time elapsed), gpu_convert (back to 0.15)."""
+        t = res.get("timing") or {}
+        wait = float(t.get("wait_s", total))
+        wall = float(res.get("wall_s") or wait)           # gpuq: claim -> finish
+        elapsed = float(res.get("elapsed_s") or wall)     # the fork's own run
+        parts = {"gpu_prepare": float(t.get("prepare_s", 0.0)),
+                 "gpu_queue": max(wait - wall, 0.0),
+                 "gpu_container": max(wall - elapsed, 0.0),
+                 "gpu_transport": elapsed,
+                 "gpu_convert": float(t.get("convert_s", 0.0))}
+        parts["gpu_other"] = max(total - sum(parts.values()), 0.0)
+        for k, v in parts.items():
+            self.timing[k] += v
+            rec[k] = round(v, 2)
 
     def _inject(self, sp_path: Path, written: dict) -> None:
         """Flux and direct-rate tally means from a GPU statepoint into the rate helper."""
@@ -344,17 +401,22 @@ class GPUCoupledOperator(CoupledOperator):
 
     def __call__(self, vec, source_rate):
         if source_rate == 0.0:
+            self._bos_stale = True                      # nothing to write for the next step
             return super().__call__(vec, source_rate)   # zero rates, no transport
-        self._update_materials_and_nuclides(vec)
+        self._bos_stale = False
+        with self._timed("update_materials"):
+            self._update_materials_and_nuclides(vec)
         solved = self._gpu_solve()
         if solved is None:
             self._rate_helper.inject(None, None)
             self._last_statepoint = None
             self.backends.append("cpu")
-            return super().__call__(vec, source_rate)   # openmc.lib.run(), helper reads its tallies
+            with self._timed("cpu_fallback"):
+                return super().__call__(vec, source_rate)   # openmc.lib.run(), helper reads its tallies
         keff, self._last_statepoint = solved
         t0 = time.time()
-        rates = self._calculate_reaction_rates(source_rate)
+        with self._timed("rate_collapse", self.solves[-1]):
+            rates = self._calculate_reaction_rates(source_rate)
         print(f"  [cpu] reaction rates collapsed in {time.time() - t0:.1f} s")
         self._rate_helper.inject(None, None)
         self._n_calls += 1
@@ -362,15 +424,24 @@ class GPUCoupledOperator(CoupledOperator):
 
     def write_bos_data(self, step):
         """The beginning-of-step statepoint, as CoupledOperator names it (+ its axial companion)."""
+        if self._bos_stale:
+            # closing call of a non-final step: no solve at this state; the next step's own
+            # beginning-of-step solve writes openmc_simulation_n{step}.h5 (and its companion)
+            return
         if self._last_statepoint is None:
             return CoupledOperator.write_bos_data(step)
-        shutil.copyfile(self._last_statepoint, f"openmc_simulation_n{step}.h5")
+        with self._timed("bos_write"):
+            shutil.copyfile(self._last_statepoint, f"openmc_simulation_n{step}.h5")
         self._launch_axial(step)
 
     def finalize(self):
         self._collect_axial()
         self._discard_axial()
         return super().finalize()
+
+    def timing_summary(self) -> dict:
+        """{"phases": {sub-phase: s}, "solves": [...]} for timing.json."""
+        return {"phases": {k: round(v, 1) for k, v in self.timing.items()}, "solves": self.solves}
 
     # ------------------------------------------------------------ axial companion
 
@@ -429,6 +500,7 @@ class GPUCoupledOperator(CoupledOperator):
         run = self.workdir / f"axial_n{step:03d}"
         if run.exists():
             shutil.rmtree(run)
+        t_launch = time.time()
         os.replace(pending, run)
         source = None
         if self.source_path is not None and self.source_path.exists():
@@ -437,6 +509,7 @@ class GPUCoupledOperator(CoupledOperator):
         self._axial_settings_xml(run / "settings.xml", source)
         log = open(run / "openmc.log", "w")
         proc = subprocess.Popen(["openmc"], cwd=run, stdout=log, stderr=subprocess.STDOUT)
+        self.timing["axial_launch"] += time.time() - t_launch
         self._axial_running = (proc, run, Path.cwd() / f"openmc_axial_n{step}.h5", time.time(), log)
 
     def _collect_axial(self) -> None:
@@ -444,7 +517,8 @@ class GPUCoupledOperator(CoupledOperator):
             return
         proc, run, out, t0, log = self._axial_running
         self._axial_running = None
-        rc = proc.wait()
+        with self._timed("axial_wait"):      # blocking: the companion outlived what it overlapped
+            rc = proc.wait()
         log.close()
         sps = sorted(run.glob("statepoint.*.h5"))
         if rc != 0 or not sps:

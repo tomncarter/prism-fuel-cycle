@@ -214,6 +214,7 @@
     "external_feed": "reactor_grade",
     "k_target": 1.03,
     "k_max": 1.04,
+    "first_cycle_days": 490,
     "rod_program": true,
     "rod_bank": [
       "control"

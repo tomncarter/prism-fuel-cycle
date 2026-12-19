@@ -234,6 +234,10 @@ def gpu_tile(g: dict, names: dict[str, str]) -> str:
         who.append(f"{cname or p['comm']} ({p['vram_kib'] / 2**20:.1f} GiB)" if cname else
                    f"{p['comm']} pid {p['pid']} ({p['vram_kib'] / 2**20:.1f} GiB)")
     vram = (f"{g['vram_used_gib']:.1f} / {g['vram_gib']} GiB" if g["vram_gib"] else f"{g['vram_used_gib']:.1f} GiB")
+    if not g["procs"] and busy is not None and busy > 5:
+        # busy, but no client whose /proc/<pid>/fdinfo this process may read (another uid/gid,
+        # e.g. a container started under `sg docker` before 2026-12-19): usage unknown, not 0
+        vram = "? (GPU process not readable by the dashboard)"
     vbar = (f"<div class='bar'><span style='width:{min(100, 100 * g['vram_used_gib'] / g['vram_gib']):.0f}%'></span></div>"
             if g["vram_gib"] else "")
     t = g["temps"]
@@ -409,6 +413,8 @@ def run_info(run: Path, job: dict | None) -> dict:
 
     # timesteps: run_config, else the most files any finished cycle wrote, else the default rule
     steps = cfg.get("timesteps_days")
+    if current == 0 and cfg.get("first_cycle_timesteps_days"):   # shorter startup cycle
+        steps = cfg["first_cycle_timesteps_days"]
     n_sp = len(steps) + 1 if steps else None
     if n_sp is None:
         done = [len(glob.glob(str(run / f"cycle_{r['cycle']:03d}" / "openmc_simulation_n*.h5")))
@@ -568,6 +574,22 @@ def tests(run: dict, targets: dict) -> list[tuple[str, str, str]]:
         out.append(("T7.1", "fail", f"{len(rec)} cycles, never stable over 3"))
     else:
         out.append(("T7.1", "pending", f"{len(rec)} cycles, not yet stable"))
+
+    # T3.6 stuck-rod shutdown margin: a safety limit, so every cycle counts (not the last 3)
+    need = float(run["cfg"].get("stuck_rod_margin_pcm") or 1000.0)
+    sr = [r for r in rec if r.get("stuck_rod_margin_pcm") is not None]
+    if not sr:
+        out.append(("T3.6", "pending" if run.get("rod") else "na",
+                    "no stuck-rod check yet (runs from 2026-12-19)" if run.get("rod") else "no movable bank"))
+    else:
+        w = min(sr, key=lambda r: r["stuck_rod_margin_pcm"])
+        k = w.get("stuck_rod_k") or 1.0
+        sd = (w.get("stuck_rod_k_unc") or 0.0) / k ** 2 * 1e5
+        ok = w["stuck_rod_margin_pcm"] - 2 * sd >= need
+        out.append(("T3.6", "pass" if ok else "fail",
+                    f"worst shutdown margin {w['stuck_rod_margin_pcm']:.0f} ± {sd:.0f} pcm with rod "
+                    f"({w.get('stuck_rod_slot')}) stuck out, cycle {w['cycle']} (need {need:.0f}; "
+                    f"{len(sr)} cycle(s) checked)"))
 
     if rec:
         kmax = max(r["boec_keff"] for r in rec)
@@ -1276,6 +1298,7 @@ def build_html(refresh: int | None = None, msg: str = "", ok: bool = True) -> st
     out.append("<p class='sub'>Tests: T1.1 BOEC k within ±200 pcm of the reload target · T1.2 EOEC k ≥ 1 (2σ, last 3) · "
                "T1.4 CR within ±5% of Triplett (mean of last 3) · T2.1 avg discharge burnup ±5 MWd/kg · "
                "T2.2 peak ≤ 1.05× Triplett · T5.1 BOEC σ ≤ 15 pcm · T7.1 equilibrium (3 cycles) · "
+               "T3.6 stuck-rod shutdown margin ≥ 1000 pcm (2σ, every cycle: bank in, worst rod out) · "
                "T7.4 no BOEC k above k_max. Burnup tests need runs/&lt;run&gt;/burnup/burnup_summary.json "
                "(python -m fuel_cycle.burnup_map).</p>")
     out.append("</div></body></html>")

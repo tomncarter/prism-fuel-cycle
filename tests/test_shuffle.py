@@ -113,3 +113,35 @@ def test_runner_hook_writes_shuffle_json(tmp_path):
     assert doc["strategy"] == "out_in" and doc["moves"] and doc["fresh"]
     vacant = {p.material_id for p in r.batch_mgr.vacant_fuel_positions(state, r._positions, r._fuel_types)}
     assert vacant == {f["slot"] for f in doc["fresh"]}
+
+
+def _fresh_neighbour_frac(plan, slot_qr):
+    from fuel_cycle.shuffle import NEIGHBOURS
+    fresh = {slot_qr[s] for s in plan.fresh_slots}
+    fuel = set(slot_qr.values())
+    fr = []
+    for q, r in fresh:
+        nb = [(q + a, r + b) for a, b in NEIGHBOURS if (q + a, r + b) in fuel]
+        fr.append(sum(n in fresh for n in nb) / len(nb))
+    return sum(fr) / len(fr)
+
+
+def test_scatter_declusters_fresh_fuel():
+    """scatter > 0 keeps fresh driver groups apart (sorted flatten clusters them, 2026-12-19)."""
+    import copy
+    from fuel_cycle.shuffle import candidate_plans
+    in_core, slot_qr, slot_type, power = _core()
+    plans = candidate_plans(in_core, slot_qr, slot_type, power, scatters=(1.0, 3.0))
+    assert set(plans) == {"in_place", "low_leakage", "flatten_sorted", "flatten_scatter1", "flatten_scatter3"}
+    frac = {n: _fresh_neighbour_frac(p, slot_qr) for n, p in plans.items()}
+    assert frac["flatten_scatter3"] < frac["flatten_sorted"]
+    for p in plans.values():
+        assert p.symmetric
+        apply_plan(p, copy.deepcopy(in_core), slot_qr)
+
+
+def test_scatter_zero_is_sorted_flatten():
+    in_core, slot_qr, slot_type, power = _core()
+    a = plan_shuffle("flatten", in_core, slot_qr, slot_type, power)
+    b = plan_shuffle("flatten", in_core, slot_qr, slot_type, power, scatter=0.0)
+    assert a.moves == b.moves and a.fresh_slots == b.fresh_slots

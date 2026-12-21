@@ -1201,6 +1201,11 @@ class CycleRunner:
         with self._timed("fabrication"):
             fresh_entries, fab_totals = self._reload(state, cycle, scale)
             self.batch_mgr.load_fresh(state, fresh_entries)
+        if self.cfg.depletion_backend == "gpu":
+            # the last step's axial companion overlapped EOC, refuelling and the reload search
+            from fuel_cycle.gpu_deplete import collect_detached_axial
+            with self._timed("axial_tail"):
+                collect_detached_axial()
         self._write_timing(cycle_dir)
 
         return CycleRecord(

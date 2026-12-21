@@ -196,7 +196,10 @@ beginning-of-step GPU solve the operator runs an **axial companion** on the cont
 (same exported 0.15 model, only `power_axial`, warm from the GPU source, overlapping the corrector's GPU solve;
 profile `gpu_axial` = 100k × 25 active, `--gpu-axial-profile none` turns it off) and saves
 `openmc_axial_n{i}.h5` beside it; `plot_axial_power.axial_statepoint` picks it up (power_burnup, postprocess,
-notebooks). Runs before 2026-12-16 (incl. jobq #30) have none. Speed: 15M
+notebooks). Since 2026-12-21 an operator's `finalize` no longer waits for its last companion: it is handed to
+`gpu_deplete._DETACHED_AXIAL` and collected at the next companion launch (after the next rod step's search, operator
+init and BOS solve), at cycle end after the reload search (`axial_tail` phase), or at exit. Kept on for the campaign
+(user, 2026-12-21: fine axial shape/peaking for the power–burnup charts). Runs before 2026-12-16 (incl. jobq #30) have none. Speed: 15M
 histories in 134 s on fresh fuel, ~470 s for a warm 7.5M on depleted fuel (one B60).
 Validated 2026-12-15 (`runs/rrtest_gpu` vs `rrtest_direct`, breakeven_k103, 700 d / 14 steps, 29 solves, no
 fallbacks): k within ~1σ per step, actinide EOC inventories within 0.1% (U236/U234 +0.3–0.7%, Cm244 −0.6%),

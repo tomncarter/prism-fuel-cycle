@@ -93,6 +93,48 @@ def _workers() -> int:
 # ---------------------------------------------------------------- flux collapse
 
 _COLLAPSE: dict = {}        # (nuclides, MTs, temperature, groups) -> (n_nuc, n_rx, n_grp) matrix
+
+# An axial companion still running when its operator finalizes (2026-12-21): handed over here
+# instead of blocking finalize(), so it overlaps the next step's rod search, operator init and
+# beginning-of-step GPU solve.  Collected when the next companion launches (one at a time), by
+# collect_detached_axial() at cycle end, or at exit.  Before, every rod step's finalize waited
+# for it (~13 min per cycle on pins+z5 untrimmed, growing as trimming shortens the GPU solves).
+_DETACHED_AXIAL: Optional[tuple] = None
+
+
+def _finish_axial(running: tuple) -> None:
+    """Wait for a companion (Popen, run dir, output path, start time, log) and keep its statepoint."""
+    proc, run, out, t0, log = running
+    rc = proc.wait()
+    log.close()
+    sps = sorted(run.glob("statepoint.*.h5"))
+    if rc != 0 or not sps:
+        print(f"  WARNING: axial companion for {out.name} failed (exit {rc}); see {run / 'openmc.log'}")
+        return
+    os.replace(sps[-1], out)
+    shutil.rmtree(run, ignore_errors=True)
+    try:
+        import h5py
+        with h5py.File(out, "r") as h:
+            ran = f"{float(h['runtime/total'][()]):.0f} s"
+    except (OSError, KeyError):
+        ran = "?"
+    print(f"  [cpu] axial companion {out.name}: ran {ran}, ready {time.time() - t0:.0f} s after launch")
+
+
+def collect_detached_axial() -> float:
+    """Wait for a companion left running by a finalized operator; returns the seconds waited."""
+    global _DETACHED_AXIAL
+    if _DETACHED_AXIAL is None:
+        return 0.0
+    running, _DETACHED_AXIAL = _DETACHED_AXIAL, None
+    t0 = time.time()
+    _finish_axial(running)
+    return time.time() - t0
+
+
+import atexit  # noqa: E402
+atexit.register(collect_detached_axial)
 _BUILD: tuple = ()          # what _collapse_row needs, inherited by the forked workers
 
 
@@ -497,7 +539,12 @@ class GPUCoupledOperator(CoupledOperator):
         self._launch_axial(step)
 
     def finalize(self):
-        self._collect_axial()
+        global _DETACHED_AXIAL
+        if self._axial_running is not None:      # don't wait: see _DETACHED_AXIAL
+            if _DETACHED_AXIAL is not None:
+                with self._timed("axial_wait"):
+                    collect_detached_axial()
+            _DETACHED_AXIAL, self._axial_running = self._axial_running, None
         self._discard_axial()
         return super().finalize()
 
@@ -555,7 +602,9 @@ class GPUCoupledOperator(CoupledOperator):
 
     def _launch_axial(self, step: int) -> None:
         """Start the companion for the solve just written as step `step` (cwd: output dir)."""
-        self._collect_axial()                  # one at a time
+        with self._timed("axial_wait"):        # one at a time, a finalized operator's too
+            collect_detached_axial()
+        self._collect_axial()
         pending, self._axial_pending = self._axial_pending, None
         if pending is None:
             return
@@ -577,24 +626,9 @@ class GPUCoupledOperator(CoupledOperator):
     def _collect_axial(self) -> None:
         if self._axial_running is None:
             return
-        proc, run, out, t0, log = self._axial_running
-        self._axial_running = None
+        running, self._axial_running = self._axial_running, None
         with self._timed("axial_wait"):      # blocking: the companion outlived what it overlapped
-            rc = proc.wait()
-        log.close()
-        sps = sorted(run.glob("statepoint.*.h5"))
-        if rc != 0 or not sps:
-            print(f"  WARNING: axial companion for {out.name} failed (exit {rc}); see {run / 'openmc.log'}")
-            return
-        os.replace(sps[-1], out)
-        shutil.rmtree(run, ignore_errors=True)
-        try:
-            import h5py
-            with h5py.File(out, "r") as h:
-                ran = f"{float(h['runtime/total'][()]):.0f} s"
-        except (OSError, KeyError):
-            ran = "?"
-        print(f"  [cpu] axial companion {out.name}: ran {ran}, ready {time.time() - t0:.0f} s after launch")
+            _finish_axial(running)
 
     def _discard_axial(self) -> None:
         if self._axial_pending is not None:

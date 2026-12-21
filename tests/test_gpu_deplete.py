@@ -136,6 +136,9 @@ def _axial_fake(tmp_path, **kw):
     f = _fake(tmp_path, workdir=tmp_path / "work", _axial_pending=None, _axial_running=None,
               axial_settings={"particles": 100_000, "batches": 45, "inactive": 20}, **kw)
     f._discard_axial = types.MethodType(Op._discard_axial, f)
+    f._timed = types.MethodType(Op._timed, f)
+    f._collect_axial = types.MethodType(Op._collect_axial, f)
+    f.timing = gd.defaultdict(float)
     f.workdir.mkdir()
     return f
 
@@ -187,6 +190,46 @@ def test_axial_settings_xml(tmp_path, warm):
     assert len(s.findall("output")) == 1 and s.findtext("output/summary") == "false"
     srcs = s.findall("source")
     assert len(srcs) == 1 and (srcs[0].get("file") == str(src) if warm else srcs[0].get("type") == "independent")
+
+
+def _fake_companion(tmp_path, name, sleep_s):
+    """A running 'companion': a subprocess that writes statepoint.1.h5 after sleep_s."""
+    import subprocess
+    import sys
+    import time
+    run = tmp_path / f"axial_{name}"
+    run.mkdir()
+    log = open(run / "openmc.log", "w")
+    proc = subprocess.Popen([sys.executable, "-c",
+                             f"import time, pathlib; time.sleep({sleep_s}); "
+                             f"pathlib.Path({str(run)!r}, 'statepoint.1.h5').write_text('sp')"],
+                            stdout=log, stderr=subprocess.STDOUT)
+    return (proc, run, tmp_path / f"openmc_axial_{name}.h5", time.time(), log)
+
+
+def test_finalize_detaches_companion_and_cycle_end_collects(tmp_path, monkeypatch):
+    import time
+    from openmc.deplete import CoupledOperator
+    monkeypatch.setattr(CoupledOperator, "finalize", lambda self: None)
+    monkeypatch.setattr(gd, "_DETACHED_AXIAL", None)
+    f = Op.__new__(Op)                                   # finalize() calls super()
+    f.__dict__.update(vars(_axial_fake(tmp_path)))
+    f._axial_running = _fake_companion(tmp_path, "n4", 1.0)
+    t0 = time.time()
+    f.finalize()
+    assert time.time() - t0 < 0.5                       # did not wait for it
+    assert f._axial_running is None and gd._DETACHED_AXIAL is not None
+    assert gd.collect_detached_axial() > 0.0
+    assert (tmp_path / "openmc_axial_n4.h5").read_text() == "sp"
+    assert gd._DETACHED_AXIAL is None and gd.collect_detached_axial() == 0.0
+
+
+def test_next_launch_collects_detached_companion(tmp_path, monkeypatch):
+    monkeypatch.setattr(gd, "_DETACHED_AXIAL", _fake_companion(tmp_path, "n2", 0.2))
+    f = _axial_fake(tmp_path)
+    Op._launch_axial(f, 3)                              # nothing pending: only collects
+    assert (tmp_path / "openmc_axial_n2.h5").exists() and gd._DETACHED_AXIAL is None
+    assert f.timing["axial_wait"] > 0.0
 
 
 def test_axial_statepoint_prefers_companion(tmp_path):

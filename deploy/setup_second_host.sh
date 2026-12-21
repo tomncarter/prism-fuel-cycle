@@ -83,11 +83,12 @@ link)
     ;;
 nfs-server)
     # compute2: export the repo (runs/ and the gpu spools in it) to the other end of the 100G link.
-    # root_squash stays on: remote gpuq workers and their GPU containers run as the remote user.
+    # no_root_squash (2026-12-21): compute1's jobq containers run as root and write runs/ like compute2's.
+    # Only the other end of the private 100G /30 link is allowed.
     CLIENT=${2:-10.100.0.2}
     REPO=$(cd "$(dirname "$0")/.." && pwd)
     dnf -y install nfs-utils
-    LINE="$REPO $CLIENT(rw,sync,no_subtree_check,root_squash)"
+    LINE="$REPO $CLIENT(rw,sync,no_subtree_check,no_root_squash)"
     mkdir -p /etc/exports.d
     echo "$LINE" > /etc/exports.d/prism.exports
     setsebool -P nfs_export_all_rw 1

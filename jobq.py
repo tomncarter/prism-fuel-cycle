@@ -23,11 +23,24 @@ Example:
     python3 jobq.py add -- python -m fuel_cycle.cycle_runner core_loadouts/prism_breakeven_k103.json \\
         --pins --axial-zones 5 --profile burnup --cycles 20
 
-A node is busy while any prism-openmc container is pinned to it (queued or launched by hand)
-or a queue job was started on it; so jobs started manually are respected.  A cycle_runner job
+A node holds two GPU-backed jobs or one other job (2026-12-21; NODE_UNITS).  GPU-backed (`gpu_job`:
+--depletion-backend gpu, a GPU loading_check/rod_worth/loading_search, or a cycle_runner loadout whose
+fuel_cycle block sets depletion_backend gpu; `add --gpu/--cpu` overrides) jobs barely use the CPU
+between GPU transports, so they take one unit, run with SHARE=2 (half the node's OpenMP threads) and
+share its cpuset.  A prism-openmc container pinned to a node that isn't a running queue job (launched
+by hand) takes the whole node, so jobs started manually are respected.  A cycle_runner job
 whose run directory is already in use by a running container waits rather than starting a
 second writer on it.  Each job runs detached (own session), so restarting the scheduler
 does not stop it; its exit code goes to queue/jobs/<id>.exit and its output to logs/<name>.log.
+
+Several hosts (2026-12-21): run one scheduler per host on the same repo (compute1 mounts compute2's
+over NFS).  Each scheduler launches on its own host's NUMA nodes, records job["host"] and polls,
+counts and kills only its own jobs; a running job without a host belongs to the host whose user
+owns queue/ (jobs from before).  `add --host H` keeps a job to one host.  `cancel --kill` on
+another host's job sets kill_requested and that host's scheduler stops it.  The lock is a POSIX
+lock (fcntl.lockf), which NFS shares between hosts (flock and NFS locks don't exclude each other).
+queue/ and logs/ are group prism (setgid, umask 002), the uid compute1's scheduler runs as.
+Each scheduler writes queue/hosts/<host>.json every tick; `list` shows them.
 
 Jobs with target "cloud" (`add --target cloud`, or `kick` a queued one) run on their own GCE spot
 VM (CloudBackend: project prism-reactor-testing, c2d-highcpu-32, one at a time because the
@@ -44,6 +57,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -58,6 +72,10 @@ JOBDIR = QDIR / "jobs"
 PAUSED = QDIR / "PAUSED"
 LOGS = ROOT / "logs"
 NODES = (0, 1)
+NODE_UNITS = 2          # per node: a GPU-backed job takes 1, any other job 2
+HOST = os.environ.get("JOBQ_HOST") or socket.gethostname().split(".")[0]
+HOSTS_DIR_NAME = "hosts"
+HOST_STALE_S = 300
 STATES = ("queued", "held", "running", "done", "failed", "cancelled")
 
 sys.path.insert(0, str(ROOT))
@@ -74,13 +92,18 @@ def locked():
     """Exclusive lock around a read-modify-write of queue.json; yields the doc."""
     QDIR.mkdir(exist_ok=True)
     JOBDIR.mkdir(exist_ok=True)
-    with open(QDIR / ".lock", "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        doc = load()
-        yield doc
-        tmp = QFILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc, indent=1))
-        tmp.replace(QFILE)
+    os.umask(0o002)                       # queue/ and logs/ are shared with the other hosts' group
+    lock = QDIR / ".lock"
+    with open(lock, "a") as lk:
+        fcntl.lockf(lk, fcntl.LOCK_EX)    # POSIX: excludes the other hosts' schedulers over NFS
+        try:
+            doc = load()
+            yield doc
+            tmp = QFILE.with_suffix(f".tmp-{HOST}")
+            tmp.write_text(json.dumps(doc, indent=1))
+            tmp.replace(QFILE)
+        finally:
+            fcntl.lockf(lk, fcntl.LOCK_UN)
 
 
 def load() -> dict:
@@ -137,6 +160,77 @@ def _git_rev() -> str:
         return "?"
 
 
+def gpu_job(argv: list[str]) -> bool:
+    """Whether a run_openmc.sh command does its transports on the GPUs (see the module docstring)."""
+    def opt(name):
+        for i, a in enumerate(argv):
+            if a == name and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith(name + "="):
+                return a.split("=", 1)[1]
+        return None
+    mod = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-m"), "")
+    if mod in ("fuel_cycle.loading_check",):
+        return (opt("--backend") or "gpu") == "gpu"
+    if mod in ("fuel_cycle.rod_worth", "fuel_cycle.loading_search"):
+        return opt("--backend") == "gpu"
+    if mod != "fuel_cycle.cycle_runner":
+        return False
+    dep = opt("--depletion-backend")
+    if dep is None:
+        loadout = next((a for a in argv if a.endswith(".json")), None)
+        try:
+            dep = json.loads((ROOT / loadout).read_text()).get("fuel_cycle", {}).get("depletion_backend")
+        except (OSError, ValueError, TypeError):
+            dep = None
+    return dep == "gpu"
+
+
+def units(job: dict) -> int:
+    return 1 if job.get("gpu") else NODE_UNITS
+
+
+def _legacy_host() -> bool:
+    """Whether this host owns running jobs launched before jobs carried a host (queue/'s owner)."""
+    try:
+        return QDIR.stat().st_uid == os.getuid()
+    except OSError:
+        return True
+
+
+def owner(job: dict) -> str | None:
+    """The host whose scheduler polls and kills this job (None: another host's legacy job)."""
+    if job.get("host"):
+        return job["host"]
+    return HOST if _legacy_host() else None
+
+
+def mine(job: dict) -> bool:
+    return job.get("backend") == "local" and owner(job) == HOST
+
+
+def write_heartbeat(nodes) -> None:
+    d = QDIR / HOSTS_DIR_NAME
+    try:
+        d.mkdir(exist_ok=True)
+        tmp = d / f".{HOST}.tmp"
+        tmp.write_text(json.dumps({"host": HOST, "time": time.time(), "pid": os.getpid(), "nodes": list(nodes)}))
+        tmp.replace(d / f"{HOST}.json")
+    except OSError:
+        pass
+
+
+def heartbeats() -> dict[str, dict]:
+    out = {}
+    for p in sorted((QDIR / HOSTS_DIR_NAME).glob("*.json")):
+        try:
+            doc = json.loads(p.read_text())
+            out[doc["host"]] = doc
+        except (OSError, ValueError, KeyError):
+            continue
+    return out
+
+
 class LocalBackend:
     """Runs a job with ./run_openmc.sh pinned to one NUMA node of this host."""
 
@@ -145,21 +239,24 @@ class LocalBackend:
     def __init__(self, nodes=NODES):
         self.nodes = tuple(nodes)
 
-    def busy(self, doc: dict) -> tuple[set[int], set[str]]:
-        """(busy nodes, run dirs in use) from docker containers and our own running jobs."""
-        nodes, dirs = set(), set()
+    def busy(self, doc: dict) -> tuple[dict[int, int], set[str]]:
+        """({node: units in use}, run dirs in use) from docker containers and our own running jobs."""
+        used: dict[int, int] = {}
+        dirs = set()
+        ours = {f"jobq-{j['id']}" for j in doc["jobs"] if j["state"] == "running" and mine(j)}
         for j in docker_jobs():
-            for n in str(j["node"]).split(","):
-                if n.isdigit():
-                    nodes.add(int(n))
+            if j.get("name") not in ours:          # launched by hand (or not ours): whole node
+                for n in str(j["node"]).split(","):
+                    if n.isdigit():
+                        used[int(n)] = used.get(int(n), 0) + NODE_UNITS
             if j["run_dir"]:
                 dirs.add(j["run_dir"])
         for j in doc["jobs"]:
-            if j["state"] == "running" and j.get("backend") == self.name:
-                nodes.add(j["node_used"])
+            if j["state"] == "running" and mine(j):
+                used[j["node_used"]] = used.get(j["node_used"], 0) + units(j)
                 if j.get("run_dir"):
                     dirs.add(j["run_dir"])
-        return nodes, dirs
+        return used, dirs
 
     def launch(self, job: dict, node: int) -> None:
         LOGS.mkdir(exist_ok=True)
@@ -167,6 +264,8 @@ class LocalBackend:
         exit_file = JOBDIR / f"{job['id']}.exit"
         exit_file.unlink(missing_ok=True)
         env = dict(os.environ, NUMA_NODE=str(node), DOCKER_NAME=f"jobq-{job['id']}")
+        if job.get("gpu"):
+            env["SHARE"] = str(NODE_UNITS)
         if job.get("threads"):
             env["THREADS"] = str(job["threads"])
         if job.get("reserve_cores") is not None:
@@ -181,7 +280,8 @@ class LocalBackend:
             p = subprocess.Popen(["bash", "-c", script, "jobq", *job["argv"]], cwd=ROOT, env=env,
                                  stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  start_new_session=True)
-        job.update(state="running", backend=self.name, node_used=node, pid=p.pid, log=str(log.relative_to(ROOT)),
+        job.update(state="running", backend=self.name, host=HOST, node_used=node, pid=p.pid,
+                   log=str(log.relative_to(ROOT)),
                    started_at=now(), commit=rev)
 
     def poll(self, job: dict) -> None:
@@ -446,9 +546,16 @@ def tick(backends, log=print) -> None:
     local = next((b for b in backends if b.name == "local"), None)
     cloud = next((b for b in backends if b.name == "cloud"), None)
     with locked() as doc:
+        if local:
+            write_heartbeat(local.nodes)
+            for j in doc["jobs"]:          # another host asked us to stop one of ours
+                if j["state"] == "running" and mine(j) and j.get("kill_requested"):
+                    local.kill(j)
+                    j.update(state="cancelled", ended_at=now(), exit_code=None)
+                    log(f"{now()} #{j['id']} {j['name']} killed (requested {j['kill_requested']})")
         for be in backends:
             for j in doc["jobs"]:
-                if j["state"] == "running" and j.get("backend") == be.name:
+                if j["state"] == "running" and j.get("backend") == be.name and (be.name != "local" or mine(j)):
                     try:
                         be.poll(j)
                     except Exception as e:  # noqa: BLE001 - a flaky gcloud call must not stop the loop
@@ -458,19 +565,22 @@ def tick(backends, log=print) -> None:
                             + (f" - {j['note']}" if j.get("note") else ""))
         if PAUSED.exists():
             return
-        busy, dirs = local.busy(doc) if local else (set(), set())
+        used, dirs = local.busy(doc) if local else ({}, set())
         dirs |= {j["run_dir"] for j in doc["jobs"] if j["state"] == "running" and j.get("run_dir")}
         for j in doc["jobs"]:
             if j.get("run_dir") and j["run_dir"] in dirs:
                 continue
-            if local and ready(j, doc, "local"):
-                free = [n for n in local.nodes if n not in busy]
+            if local and ready(j, doc, "local") and j.get("host_want", "any") in ("any", HOST):
+                need = units(j)
+                # fullest node that still fits: GPU jobs pair up, leaving whole nodes for CPU jobs
+                free = sorted((n for n in local.nodes if used.get(n, 0) + need <= NODE_UNITS),
+                              key=lambda n: (-used.get(n, 0), n))
                 want = j.get("node", "any")
                 free = free if want == "any" else [n for n in free if n == int(want)]
                 if not free:
                     continue    # later jobs may still fit another node (e.g. pinned to the free one)
                 local.launch(j, free[0])
-                busy.add(free[0])
+                used[free[0]] = used.get(free[0], 0) + need
                 log(f"{now()} #{j['id']} {j['name']} started on node {free[0]} (pid {j['pid']})")
             elif cloud and ready(j, doc, "cloud") and cloud.capacity(doc) > 0:
                 try:
@@ -509,7 +619,8 @@ def cmd_add(a):
         for d in after:
             find(doc, d)
         job = dict(id=doc["next_id"], name=a.name or default_name(argv), argv=argv, node=a.node,
-                   after=after, threads=a.threads, reserve_cores=a.reserve_cores, target=a.target,
+                   after=after, gpu=gpu_job(argv) if getattr(a, "gpu", None) is None else a.gpu,
+                   host_want=getattr(a, "host", None) or "any", threads=a.threads, reserve_cores=a.reserve_cores, target=a.target,
                    machine=getattr(a, "machine", None), max_hours=getattr(a, "max_hours", None), run_dir=_cycle_run_dir(argv), state="held" if a.hold else "queued", added_at=now())
         doc["next_id"] += 1
         if a.top:
@@ -517,7 +628,7 @@ def cmd_add(a):
             doc["jobs"].insert(first, job)
         else:
             doc["jobs"].append(job)
-    print(f"#{job['id']} {job['name']} {job['state']}")
+    print(f"#{job['id']} {job['name']} {job['state']}" + (" (GPU, half node)" if job["gpu"] else ""))
 
 
 def _age(ts: str | None) -> str:
@@ -536,14 +647,23 @@ def cmd_list(a):
     if not show:
         print("queue empty")
         return
-    print(f"{'id':>4}  {'state':9} {'node':>4} {'age':>7}  name / note")
+    hbs = heartbeats()
+    if hbs:
+        print("schedulers: " + ", ".join(
+            f"{h} ({'ok' if time.time() - d['time'] < HOST_STALE_S else 'STALE %.0f min' % ((time.time() - d['time']) / 60)})"
+            for h, d in hbs.items()))
+    print(f"{'id':>4}  {'state':9} {'node':>11} {'age':>7}  name / note")
     for j in show:
         node = j.get("node_used", j.get("node", "any")) if j["state"] != "queued" else j.get("node", "any")
+        if j["state"] != "queued" and j.get("host"):
+            node = f"{j['host']}:{node}"
+        elif j["state"] == "queued" and j.get("host_want", "any") != "any":
+            node = f"{j['host_want']}:{node}"
         when = _age(j.get("started_at") if j["state"] == "running" else j.get("ended_at") or j.get("added_at"))
         note = blocked_reason(j, doc) if j["state"] == "queued" else (
             f"exit {j.get('exit_code')}" + (f": {j['note']}" if j.get("note") else "")
             if j["state"] == "failed" else "")
-        print(f"{j['id']:>4}  {j['state']:9} {str(node):>4} {when:>7}  {j['name']}"
+        print(f"{j['id']:>4}  {j['state']:9} {str(node):>11} {when:>7}  {j['name']}"
               + (f"  [{note}]" if note else ""))
 
 
@@ -573,6 +693,10 @@ def cmd_cancel(a):
         if j["state"] == "running":
             if not a.kill:
                 sys.exit(f"#{a.id} is running; use --kill to stop it")
+            if j["backend"] == "local" and not mine(j):
+                j["kill_requested"] = now()
+                print(f"#{a.id} runs on {j.get('host') or 'another host'}: asked its scheduler to stop it")
+                return
             BACKENDS[j["backend"]]().kill(j)
             j.update(state="cancelled", ended_at=now(), exit_code=None)
         elif j["state"] in ("queued", "held"):
@@ -600,7 +724,7 @@ def cmd_retry(a):
         if old["state"] not in ("failed", "cancelled", "done"):
             sys.exit(f"#{a.id} is {old['state']}")
         gone = []
-        keep = ("name", "argv", "node", "after", "threads", "reserve_cores", "target", "machine", "max_hours",
+        keep = ("name", "argv", "node", "after", "gpu", "host_want", "threads", "reserve_cores", "target", "machine", "max_hours",
                 "run_dir")
         job = {k: old.get(k) for k in keep} | dict(id=doc["next_id"], state="queued", added_at=now(),
                                                     retry_of=old["id"])
@@ -674,6 +798,9 @@ def main():
     p.add_argument("--target", default="local", choices=["local", "cloud"])
     p.add_argument("--machine", help=f"cloud machine type (default {CLOUD_MACHINE})")
     p.add_argument("--max-hours", type=float, help=f"cloud VM run-time cap (default {CLOUD_MAX_HOURS:g})")
+    p.add_argument("--host", help="only start on this host (its scheduler's JOBQ_HOST / short hostname)")
+    p.add_argument("--gpu", action=argparse.BooleanOptionalAction, default=None,
+                   help="GPU-backed: half a node (two per node, SHARE=2); default: detected (gpu_job)")
     p.add_argument("--top", action="store_true", help="put at the head of the queue")
     p.add_argument("--hold", action="store_true", help="add but don't start until `release`")
     p.add_argument("argv", nargs=argparse.REMAINDER)

@@ -13,12 +13,12 @@ class FakeBackend(jobq.LocalBackend):
         self.exits = {}          # job id -> exit code once "finished"
 
     def busy(self, doc):
-        nodes, dirs = set(self.docker_nodes), set(self.docker_dirs)
+        used, dirs = {n: jobq.NODE_UNITS for n in self.docker_nodes}, set(self.docker_dirs)
         for j in doc["jobs"]:
             if j["state"] == "running":
-                nodes.add(j["node_used"])
+                used[j["node_used"]] = used.get(j["node_used"], 0) + jobq.units(j)
                 dirs.add(j.get("run_dir"))
-        return nodes, dirs
+        return used, dirs
 
     def launch(self, job, node):
         job.update(state="running", backend="local", node_used=node, pid=0)
@@ -39,7 +39,7 @@ def qdir(tmp_path, monkeypatch):
 
 def add(*argv, **kw):
     a = argparse.Namespace(name=None, node="any", after=None, threads=None, reserve_cores=None,
-                           target="local", top=False, hold=False, argv=["--", *argv])
+                           target="local", top=False, hold=False, host=None, argv=["--", *argv])
     vars(a).update(kw)
     jobq.cmd_add(a)
     return jobq.load()["jobs"][-1]["id"]
@@ -232,3 +232,107 @@ def test_dashboard_queue_buttons(monkeypatch):
     monkeypatch.setattr(sd, "CONTROL_TOKEN", None)
     assert "Queue empty" in sd.queue_section(doc)
     assert sd.queue_action("restart", "abc")[0] is False
+
+
+def test_gpu_jobs_pair_up_on_a_node():
+    g = [add(*CR, f"core_loadouts/x{i}.json", "--depletion-backend", "gpu") for i in range(5)]
+    c = add("python", "build_prism_core.py", "x.json")
+    be = FakeBackend()
+    jobq.tick(be, log=lambda s: None)
+    s = states()
+    assert [s[i] for i in g[:4]] == [("running", 0), ("running", 0), ("running", 1), ("running", 1)]
+    assert s[g[4]][0] == "queued" and s[c][0] == "queued"
+    be.exits[g[0]] = be.exits[g[1]] = 0
+    jobq.tick(be, log=lambda s: None)
+    s = states()
+    assert s[g[4]] == ("running", 0) and s[c][0] == "queued"     # CPU job needs a whole node
+
+
+def test_cpu_job_keeps_whole_node_and_hand_started_containers_count_full():
+    c = add("python", "build_prism_core.py", "x.json")
+    g = add(*CR, "core_loadouts/x.json", "--depletion-backend", "gpu")
+    jobq.tick(FakeBackend(docker_nodes={1}), log=lambda s: None)
+    s = states()
+    assert s[c] == ("running", 0) and s[g][0] == "queued"
+
+
+@pytest.mark.parametrize("argv,gpu", [
+    (CR + ["core_loadouts/x.json", "--depletion-backend", "gpu"], True),
+    (CR + ["core_loadouts/x.json", "--depletion-backend=cpu"], False),
+    (["python", "-m", "fuel_cycle.loading_check", "run", "core_loadouts/x.json"], True),
+    (["python", "-m", "fuel_cycle.loading_check", "run", "x.json", "--backend", "cpu"], False),
+    (["python", "-m", "fuel_cycle.rod_worth", "x.json", "--backend", "gpu"], True),
+    (["python", "-m", "fuel_cycle.rod_worth", "x.json"], False),
+    (["python", "build_prism_core.py", "x.json"], False),
+])
+def test_gpu_job_detection(argv, gpu):
+    assert jobq.gpu_job(argv) is gpu
+
+
+def test_gpu_job_from_loadout_and_override(tmp_path, monkeypatch):
+    lo = tmp_path / "lo.json"
+    lo.write_text('{"fuel_cycle": {"depletion_backend": "gpu"}}')
+    monkeypatch.setattr(jobq, "ROOT", tmp_path)
+    assert jobq.gpu_job(CR + ["lo.json"])
+    j = add(*CR, "lo.json", gpu=False)
+    assert jobq.load()["jobs"][-1]["gpu"] is False and j
+
+
+def _as_host(monkeypatch, host):
+    monkeypatch.setattr(jobq, "HOST", host)
+
+
+class HostBackend(FakeBackend):
+    """FakeBackend that, like LocalBackend, counts only this host's running jobs and records host."""
+    def busy(self, doc):
+        used = {n: jobq.NODE_UNITS for n in self.docker_nodes}
+        for j in doc["jobs"]:
+            if j["state"] == "running" and jobq.mine(j):
+                used[j["node_used"]] = used.get(j["node_used"], 0) + jobq.units(j)
+        return used, set()
+
+    def launch(self, job, node):
+        job.update(state="running", backend="local", host=jobq.HOST, node_used=node, pid=0)
+
+    def kill(self, job):
+        self.killed = job["id"]
+
+
+def test_two_hosts_share_the_queue(monkeypatch):
+    ids = [add("python", "build_prism_core.py", f"x{i}.json") for i in range(3)]
+    pinned = add("python", "build_prism_core.py", "y.json", host="c1")
+    _as_host(monkeypatch, "c2")
+    c2 = HostBackend()
+    jobq.tick(c2, log=lambda s: None)
+    doc = jobq.load()
+    run = {j["id"]: j.get("host") for j in doc["jobs"] if j["state"] == "running"}
+    assert run == {ids[0]: "c2", ids[1]: "c2"}          # c2's two nodes; the pinned job waits for c1
+    _as_host(monkeypatch, "c1")
+    c1 = HostBackend()
+    c1.exits = {ids[0]: 0}                               # c1 must not poll c2's jobs
+    jobq.tick(c1, log=lambda s: None)
+    s = {j["id"]: (j["state"], j.get("host"), j.get("node_used")) for j in jobq.load()["jobs"]}
+    assert s[ids[0]] == ("running", "c2", 0)
+    assert s[pinned][1] == "c1" and s[ids[2]][1] == "c1" and s[pinned][0] == s[ids[2]][0] == "running"
+    assert set(jobq.heartbeats()) == {"c1", "c2"}
+
+
+def test_kill_request_goes_to_the_owner(monkeypatch):
+    j = add("python", "build_prism_core.py", "x.json")
+    _as_host(monkeypatch, "c1")
+    c1 = HostBackend()
+    jobq.tick(c1, log=lambda s: None)
+    _as_host(monkeypatch, "c2")
+    jobq.cmd_cancel(argparse.Namespace(id=j, kill=True))
+    assert jobq.load()["jobs"][0]["state"] == "running" and jobq.load()["jobs"][0]["kill_requested"]
+    _as_host(monkeypatch, "c1")
+    jobq.tick(c1, log=lambda s: None)
+    assert jobq.load()["jobs"][0]["state"] == "cancelled" and c1.killed == j
+
+
+def test_lock_is_posix(monkeypatch):
+    calls = []
+    real = jobq.fcntl.lockf
+    monkeypatch.setattr(jobq.fcntl, "lockf", lambda f, op: calls.append(op) or real(f, op))
+    add("python", "a.py")
+    assert jobq.fcntl.LOCK_EX in calls and jobq.fcntl.LOCK_UN in calls

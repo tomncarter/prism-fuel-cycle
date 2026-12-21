@@ -357,7 +357,9 @@ def jobs() -> list[dict]:
         inner = argv[argv.index("--", argv.index("prism-openmc")) + 1:] if "--" in argv[argv.index("prism-openmc"):] else []
         node = next((a.split("=")[1] for a in argv if a.startswith("--cpuset-mems=")), "?")
         threads = next((a.split("=")[1] for a in argv if a.startswith("OMP_NUM_THREADS=")), "?")
-        out.append(dict(pid=int(Path(p).name), node=node, threads=threads, started=started,
+        name = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--name"),
+                    next((a.split("=", 1)[1] for a in argv if a.startswith("--name=")), ""))
+        out.append(dict(pid=int(Path(p).name), node=node, threads=threads, started=started, name=name,
                         cmd=" ".join(inner), log=log if log.startswith("/") else "",
                         run_dir=_cycle_run_dir(inner)))
     return sorted(out, key=lambda j: j["started"])

@@ -19,7 +19,10 @@ NODE_CPUS="$(lscpu -p=CPU,CORE,NODE | grep -v '^#' | awk -F, -v n="${NUMA_NODE}"
     END { for (i=1; i<=k && i<=nc; i++) skip[order[i]]=1
           for (j in cpu) if (!(core[j] in skip)) print cpu[j] }' | sort -n | paste -sd, -)"
 NODE_NCPU="$(echo "${NODE_CPUS}" | tr ',' '\n' | wc -l)"
-THREADS="${THREADS:-${NODE_NCPU}}"
+# SHARE=n: n jobs share this node (jobq runs two GPU-backed jobs per node): OpenMP threads default
+# to NODE_NCPU / n; the cpuset stays the whole node, so either job can burst (CRAM) when the other idles.
+SHARE="${SHARE:-1}"
+THREADS="${THREADS:-$(( NODE_NCPU / SHARE ))}"
 
 # DOCKER_NAME=<name> names the container (jobq.py uses jobq-<id>, so it can stop it exactly).
 docker run --rm \

@@ -1,0 +1,25 @@
+# systemd user unit for a second-host jobq scheduler on compute1, as user prism (linger on), with
+# compute2's repo NFS-mounted at ~prism/prism-fuel-cycle.  It launches queued jobs on compute1's
+# NUMA nodes and polls/kills only its own (jobq.py docstring, "Several hosts").  No cloud backend:
+# compute2's scheduler owns that.  The job containers write runs/ as root, so the export must be
+# no_root_squash (deploy/setup_second_host.sh nfs-server); queue/ and logs/ are group prism.
+# Install (on compute1, as prism):
+#   cp ~/prism-fuel-cycle/deploy/prism-jobq-remote.service ~/.config/systemd/user/prism-jobq.service
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-jobq
+#   tail -f ~/jobq.log
+[Unit]
+Description=PRISM OpenMC job queue, second host (NFS-mounted repo)
+After=docker.service network-online.target
+
+[Service]
+WorkingDirectory=%h/prism-fuel-cycle
+UMask=0002
+ExecStart=/usr/bin/python3 %h/prism-fuel-cycle/jobq.py run --no-cloud --interval 30
+StandardOutput=append:%h/jobq.log
+StandardError=inherit
+KillMode=process
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

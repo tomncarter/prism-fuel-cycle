@@ -40,6 +40,12 @@ it used to copy the corrector's (midpoint) statepoint as the next step's and run
 companion on it that finalize() then waited for (~11 min per step on pins+z5), both overwritten
 by the next step's own solve (found 2026-12-18 from jobq #35's log).
 
+Nuclide trimming (trim_eps, off by default; fuel_cycle/nuclide_trim.py): each solve's transport
+input drops, per material, the trace nuclides that together take <= trim_eps of its absorption and
+of its total rate, ranked with the previous solve's flux (the first solve of an operator reads it
+from workdir/last_statepoint.h5; without one nothing is trimmed).  Only the transport sees fewer
+nuclides: CRAM and the flux collapse keep all of them, and the direct nuclides are never dropped.
+
 Sub-phase timing: `timing` ({phase: seconds}) and `solves` (one dict per operator call) say where
 the depletion time goes; cycle_runner writes them into timing.json (depletion_detail).
 """
@@ -196,14 +202,15 @@ class GPUCoupledOperator(CoupledOperator):
     kept; a later solve (this operator or a new one on the same core: rod steps, resumes)
     starts from it with warm_inactive inactive batches.  workdir/spool: exported inputs and
     the gpuq spool.  cards: GPUs per solve.  axial_settings: {"particles", "batches", "inactive"} of the CPU axial
-    companion run after each beginning-of-step GPU solve (None: no companion).
+    companion run after each beginning-of-step GPU solve (None: no companion).  trim_eps:
+    nuclide trimming of the transport input (module doc; None: off).
     """
 
     def __init__(self, model: openmc.Model, chain_file, *, gpu_settings: dict, spool: Path,
                  workdir: Path, source_path: Optional[Path] = None, warm_inactive: int = 5,
                  energies=None, direct_nuclides=DIRECT_NUCLIDES, direct_reactions=DIRECT_REACTIONS,
                  timeout_s: float = 4 * 3600, label: str = "", axial_settings: Optional[dict] = None,
-                 cards: int = 1, **kwargs):
+                 cards: int = 1, trim_eps: Optional[float] = None, **kwargs):
         if energies is None:
             from openmc.mgxs import GROUP_STRUCTURES
             energies = GROUP_STRUCTURES[FLUX_GROUPS]
@@ -229,6 +236,9 @@ class GPUCoupledOperator(CoupledOperator):
         self._bos_stale = False                        # last call ran no transport (zero source rate)
         self.timing: dict = defaultdict(float)         # sub-phase -> wall seconds (see _timed)
         self.solves: list[dict] = []                   # per transport: where its wall time went
+        self.trim_eps = trim_eps
+        self._trim_flux: Optional[dict] = None         # {material id: group flux} of the last GPU solve
+        self._trim_stats: Optional[dict] = None        # this solve's trim summary (for self.solves)
 
     @contextmanager
     def _timed(self, phase: str, into: Optional[dict] = None):
@@ -248,18 +258,25 @@ class GPUCoupledOperator(CoupledOperator):
         of the burnable materials as written."""
         tree = ET.parse(path)
         by_id = {m.get("id"): m for m in tree.getroot().iter("material")}
-        written = {}
+        all_dens = {}
         for mat in self.local_mats:
-            el = by_id[str(mat)]
-            for child in list(el):
-                if child.tag in ("nuclide", "element", "density", "macroscopic"):
-                    el.remove(child)
             dens = {}
             for nuc in self.number.nuclides:
                 if nuc in self.nuclides_with_data:
                     val = 1.0e-24 * self.number.get_atom_density(mat, nuc)
                     if val > 0.0:
                         dens[nuc] = val
+            all_dens[str(mat)] = dens
+        keep = self._trim_keep(all_dens) if getattr(self, "trim_eps", None) else None
+        written = {}
+        for mat in self.local_mats:
+            el = by_id[str(mat)]
+            for child in list(el):
+                if child.tag in ("nuclide", "element", "density", "macroscopic"):
+                    el.remove(child)
+            dens = all_dens[str(mat)]
+            if keep is not None:
+                dens = {n: v for n, v in dens.items() if n in keep[str(mat)]}
             for nuc in self._direct_nuclides:
                 if dens.get(nuc, 0.0) < DENSITY_FLOOR:
                     dens[nuc] = DENSITY_FLOOR
@@ -269,6 +286,45 @@ class GPUCoupledOperator(CoupledOperator):
             written[str(mat)] = dens
         tree.write(path, xml_declaration=True, encoding="utf-8")
         return written
+
+    def _trim_keep(self, dens: dict) -> Optional[dict]:
+        """{material id: nuclides kept} at trim_eps, or None (trimming off, or no flux yet)."""
+        if not self.trim_eps:
+            return None
+        if self._trim_flux is None:
+            self._trim_flux = self._load_trim_flux(self.workdir / "last_statepoint.h5")
+        if not self._trim_flux:
+            print("  nuclide trim: no previous flux for this core yet; this solve is untrimmed")
+            return None
+        from fuel_cycle.nuclide_trim import keep_sets
+        t0 = time.time()
+        temps = {m: openmc.lib.materials[int(m)].temperature for m in dens}
+        keep = keep_sets(dens, self._trim_flux, list(self._rate_helper.nuclides), temps,
+                         self._energies, self.trim_eps, self._direct_nuclides)
+        full = np.mean([len(d) for d in dens.values()])
+        kept = np.mean([len(k) for k in keep.values()])
+        self._trim_stats = {"trim_eps": self.trim_eps, "nuclides_full": round(float(full), 1),
+                            "nuclides_kept": round(float(kept), 1), "trim_s": round(time.time() - t0, 2)}
+        print(f"  nuclide trim eps {self.trim_eps:g}: {full:.0f} -> {kept:.0f} nuclides per material"
+              f" ({time.time() - t0:.1f} s)")
+        return keep
+
+    def _load_trim_flux(self, sp_path: Path) -> dict:
+        """{material id: group flux} from a GPU statepoint's flux tally ({} if none fits)."""
+        if not sp_path.exists():
+            return {}
+        try:
+            with openmc.StatePoint(str(sp_path), autolink=False) as sp:
+                t = sp.tallies[FLUX_TALLY_ID]
+                mids = [str(int(b)) for b in t.filters[0].bins]
+                n_grp = len(t.filters[1].values) - 1
+                if n_grp != len(self._energies) - 1:
+                    return {}
+                flux = t.mean.reshape(len(mids), n_grp)
+        except (KeyError, OSError, ValueError) as e:
+            print(f"  nuclide trim: can't read the flux in {sp_path.name} ({e})")
+            return {}
+        return {m: flux[i].copy() for i, m in enumerate(mids)}
 
     def _tallies_xml(self, path: Path) -> None:
         """Append the flux and direct-rate tallies (burnable materials in helper order)."""
@@ -322,6 +378,7 @@ class GPUCoupledOperator(CoupledOperator):
         rec = {"call": n}
         self.solves.append(rec)
         xml = self.workdir / f"gpu_step_{n:03d}"
+        self._trim_stats = None
         with self._timed("export", rec):
             if xml.exists():
                 shutil.rmtree(xml)
@@ -333,6 +390,8 @@ class GPUCoupledOperator(CoupledOperator):
             self._tallies_xml(xml / "tallies.xml")
             warm = self.source_path is not None and self.source_path.exists()
             self._settings_xml(xml / "settings.xml", warm)
+        if self._trim_stats:
+            rec.update(self._trim_stats)
         sp_path = xml / "statepoint.h5"
         t_submit = time.time()
         try:
@@ -398,6 +457,9 @@ class GPUCoupledOperator(CoupledOperator):
                     val = rates[i, tally_nucs.index(nuc), tally_scores.index(rx)]
                     out[i, a * len(rxs) + b] = val / dens[nuc]     # per atom, as multiply_density=False
         helper.inject(flux, out)
+        if getattr(self, "trim_eps", None):
+            f2 = flux.reshape(n_mat, n_grp)
+            self._trim_flux = {str(m): f2[i].copy() for i, m in enumerate(self.burnable_mats)}
 
     def __call__(self, vec, source_rate):
         if source_rate == 0.0:

@@ -18,6 +18,13 @@ CPU jobs), so it can run next to a CPU job on the same node.  Containers run det
 (gpuq-<job>) and write their exit code into the job directory, so restarting the worker
 leaves running transports alone; a claim with neither a running container nor an exit code
 (a crash) is released and the job requeued.
+
+Several hosts: run one worker per host on the same repo (the other hosts mount it over NFS at any
+path; every path the worker uses is relative to its own copy of this file).  Claims are made with
+O_EXCL, which NFSv4 keeps atomic, and carry the claiming host; a worker manages only its own
+claims, and releases another host's only when that host's heartbeat is HOST_STALE_S old.  Each
+worker writes queue/gpuq/<host>.json; the one that can write queue/ (the repo owner's host) also
+keeps the old single-host queue/gpuq_heartbeat.json, which claims without a host belong to.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ import grp
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -37,7 +45,10 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from fuel_cycle.gpu_xml import parse_keff  # noqa: E402
 
-HEARTBEAT = ROOT / "queue" / "gpuq_heartbeat.json"
+HEARTBEAT = ROOT / "queue" / "gpuq_heartbeat.json"   # single-host (legacy) heartbeat
+HEARTBEAT_DIR = ROOT / "queue" / "gpuq"                # one <host>.json per worker
+HOST = os.environ.get("GPUQ_HOST") or socket.gethostname().split(".")[0]
+HOST_STALE_S = 600.0
 IMAGE = os.environ.get("GPUQ_IMAGE", "prism-openmc-gpu:intel")
 IMAGE_MPI = os.environ.get("GPUQ_IMAGE_MPI", "prism-openmc-gpu:intel-mpi")
 XS_DIR = "/opt/data/openmc/xs"
@@ -156,7 +167,7 @@ def _claim(job: Path, use: list[dict]) -> bool:
     except FileExistsError:
         return False
     with os.fdopen(fd, "w") as f:
-        json.dump({"card": _names(use), "time": time.time()}, f)
+        json.dump({"card": _names(use), "time": time.time(), "host": HOST}, f)
     return True
 
 
@@ -186,9 +197,47 @@ def finish(job: Path) -> None:
     log(f"done  {job.parent.parent.name}/{job.name} on {claim['card']}: exit {rc}, {k}, {doc['wall_s']} s")
 
 
+def _legacy_writer() -> bool:
+    """Whether this worker keeps the single-host heartbeat (and owns claims without a host)."""
+    if HEARTBEAT.exists():
+        return os.access(HEARTBEAT, os.W_OK)
+    d = HEARTBEAT.parent
+    return os.access(d if d.exists() else d.parent, os.W_OK)
+
+
+def heartbeats() -> dict[str, dict]:
+    """host -> heartbeat doc of every worker (per-host files, plus the legacy one if no host file
+    covers it)."""
+    out: dict[str, dict] = {}
+    for p in sorted(HEARTBEAT_DIR.glob("*.json")):
+        try:
+            doc = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        out[doc.get("host") or p.stem] = doc
+    try:
+        doc = json.loads(HEARTBEAT.read_text())
+        out.setdefault(doc.get("host") or "(legacy)", doc)
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _claim_owner(claim: dict) -> str | None:
+    if claim.get("host"):
+        return claim["host"]
+    return HOST if _legacy_writer() else None
+
+
+def _host_dead(host: str | None, hbs: dict[str, dict]) -> bool:
+    doc = hbs.get(host) if host else None
+    return doc is not None and time.time() - float(doc.get("time", 0)) > HOST_STALE_S
+
+
 def step(cs: list[dict], first: bool = False) -> dict:
     """One scheduling pass; returns {pci: job name} of busy cards."""
     live = running_containers()
+    hbs = heartbeats()
     busy: dict[str, str] = {}
     pending = []
     for job in jobs():
@@ -197,6 +246,16 @@ def step(cs: list[dict], first: bool = False) -> dict:
         claimed = (job / "claim").exists()
         if not claimed:
             pending.append(job)
+            continue
+        try:
+            owner = _claim_owner(json.loads((job / "claim").read_text()))
+        except (OSError, ValueError):
+            continue                     # being written (or just released) by another worker
+        if owner != HOST:
+            if _host_dead(owner, hbs) and time.time() - (job / "claim").stat().st_mtime > HOST_STALE_S:
+                (job / "claim").unlink(missing_ok=True)
+                log(f"requeue {job.name} (claimed by {owner}, whose worker is gone)")
+                pending.append(job)
             continue
         name = container_name(job)
         if (job / "exit_code").exists() and name not in live:
@@ -228,20 +287,30 @@ def step(cs: list[dict], first: bool = False) -> dict:
     return busy
 
 
-def heartbeat(cs: list[dict], busy: dict) -> None:
-    HEARTBEAT.parent.mkdir(exist_ok=True)
-    tmp = HEARTBEAT.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"time": time.time(), "pid": os.getpid(), "image": IMAGE, "cards": len(cs),
-                               "busy": busy, "card_list": [c["pci"] for c in cs]}))
+def _write_hb(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + f".{HOST}.tmp")
+    tmp.write_text(text)
     os.chmod(tmp, 0o644)
-    os.replace(tmp, HEARTBEAT)
+    os.replace(tmp, path)
+
+
+def heartbeat(cs: list[dict], busy: dict) -> None:
+    text = json.dumps({"time": time.time(), "pid": os.getpid(), "image": IMAGE, "cards": len(cs),
+                       "busy": busy, "card_list": [c["pci"] for c in cs], "host": HOST})
+    if _legacy_writer():
+        HEARTBEAT.parent.mkdir(exist_ok=True)
+        _write_hb(HEARTBEAT, text)
+        if not HEARTBEAT_DIR.exists():
+            HEARTBEAT_DIR.mkdir()
+            os.chmod(HEARTBEAT_DIR, 0o1777)   # other hosts' workers run as other users
+    _write_hb(HEARTBEAT_DIR / f"{HOST}.json", text)
 
 
 def run(interval: float) -> None:
     cs = cards()
     if not cs:
         sys.exit("no Intel xe GPUs with a render node")
-    log(f"gpuq: {len(cs)} cards ({', '.join(c['pci'] + ' node ' + str(c['node']) for c in cs)}), image {IMAGE}")
+    log(f"gpuq on {HOST}: {len(cs)} cards ({', '.join(c['pci'] + ' node ' + str(c['node']) for c in cs)}), image {IMAGE}")
     first = True
     while True:
         try:
@@ -254,18 +323,25 @@ def run(interval: float) -> None:
 
 
 def status() -> None:
-    try:
-        hb = json.loads(HEARTBEAT.read_text())
-        age = time.time() - hb["time"]
-        print(f"worker pid {hb['pid']}, heartbeat {age:.0f} s ago, image {hb['image']}")
-        for c in hb["card_list"]:
-            print(f"  {c}: {hb['busy'].get(c, 'idle')}")
-    except (OSError, ValueError, KeyError):
+    hbs = heartbeats()
+    if not hbs:
         print("no worker heartbeat")
+    for host, hb in hbs.items():
+        try:
+            age = time.time() - hb["time"]
+            print(f"{host}: worker pid {hb['pid']}, heartbeat {age:.0f} s ago, image {hb['image']}")
+            for c in hb["card_list"]:
+                print(f"  {c}: {hb['busy'].get(c, 'idle')}")
+        except (KeyError, TypeError):
+            print(f"{host}: unreadable heartbeat")
     for job in jobs():
-        state = ("done" if (job / "result.json").exists() else
-                 "running" if (job / "claim").exists() else "pending")
-        print(f"  {state:8s} {job.parent.parent.name}/{job.name}")
+        state = "done" if (job / "result.json").exists() else "pending"
+        if state != "done" and (job / "claim").exists():
+            try:
+                state = "running@" + (json.loads((job / "claim").read_text()).get("host") or "?")
+            except (OSError, ValueError):
+                state = "running"
+        print(f"  {state:16s} {job.parent.parent.name}/{job.name}")
 
 
 def main() -> None:

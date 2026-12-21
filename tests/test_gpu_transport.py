@@ -100,6 +100,16 @@ def test_worker_alive_reads_heartbeat(tmp_path, monkeypatch):
     assert not gt.worker_alive(tmp_path)
 
 
+def test_worker_alive_reads_any_host(tmp_path):
+    import time
+    d = tmp_path / gt.HEARTBEAT_DIR
+    d.mkdir(parents=True)
+    (d / "compute2.json").write_text(json.dumps({"time": time.time() - 3600, "cards": 2}))
+    assert not gt.worker_alive(tmp_path)
+    (d / "compute1.json").write_text(json.dumps({"time": time.time(), "cards": 2}))
+    assert gt.worker_alive(tmp_path)
+
+
 class _FakeModel:
     def __init__(self, tag, gpu):
         self.tag, self.gpu = tag, gpu
@@ -168,3 +178,48 @@ def test_run_keffs_no_worker_goes_to_cpu(tmp_path, monkeypatch):
     res = gt.run_keffs([(tmp_path / "x", lambda gpu: gpu_calls.append(gpu) or _FakeModel("x", gpu))],
                        "gpu", spool=tmp_path / "spool")
     assert res[0]["backend"] == "cpu" and gpu_calls == [False]
+
+
+def test_strict_retries_then_raises_without_cpu_fallback(monkeypatch, tmp_path):
+    from fuel_cycle import gpu_transport as gt
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(1)
+        raise gt.GPUUnavailable("GPU job x failed (exit 1)")
+
+    monkeypatch.setattr(gt, "submit_once", fail)
+    monkeypatch.setattr(gt, "worker_alive", lambda *a: True)
+    monkeypatch.setattr(gt, "STRICT", True)
+    with pytest.raises(gt.GPUStrictError):
+        gt.submit(tmp_path, tmp_path)
+    assert len(calls) == gt.STRICT_RETRIES + 1
+    assert not issubclass(gt.GPUStrictError, gt.GPUUnavailable)   # callers' CPU fallbacks don't catch it
+
+
+def test_strict_not_convertible_is_not_retried(monkeypatch, tmp_path):
+    from fuel_cycle import gpu_transport as gt
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(1)
+        raise gt.GPUUnavailable("model not convertible for the GPU fork: x")
+
+    monkeypatch.setattr(gt, "submit_once", fail)
+    monkeypatch.setattr(gt, "worker_alive", lambda *a: True)
+    monkeypatch.setattr(gt, "STRICT", True)
+    with pytest.raises(gt.GPUStrictError):
+        gt.submit(tmp_path, tmp_path)
+    assert len(calls) == 1
+
+
+def test_non_strict_still_raises_unavailable(monkeypatch, tmp_path):
+    from fuel_cycle import gpu_transport as gt
+
+    def fail(*a, **k):
+        raise gt.GPUUnavailable("GPU job x failed (exit 1)")
+
+    monkeypatch.setattr(gt, "submit_once", fail)
+    monkeypatch.setattr(gt, "STRICT", False)
+    with pytest.raises(gt.GPUUnavailable):
+        gt.submit(tmp_path, tmp_path)

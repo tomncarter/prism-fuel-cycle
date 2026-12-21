@@ -217,6 +217,13 @@ class CycleRunnerConfig:
     gpu_deplete_profile: str = "gpu_burnup"
     # CPU power_axial companion of each GPU beginning-of-step solve (None: off)
     gpu_axial_profile: Optional[str] = "gpu_axial"
+    # Nuclide trimming of GPU depletion transports (fuel_cycle/nuclide_trim.py; None: off; 1e-4
+    # benchmarked: 2.3x, +16 +- 13 pcm).  Run dir gets __trim<eps>.
+    gpu_trim_eps: Optional[float] = None
+    # Never fall back to the CPU for a transport (gpu_transport.set_strict): wait for a worker,
+    # resubmit failed jobs, else stop the run (resume with jobq.py restart).  Physics unchanged,
+    # so the run dir name is too.
+    gpu_strict: bool = False
 
     # Convergence (T7.1 / T7.3)
     equilibrium_window: int = 3            # cycles to check for stability
@@ -437,6 +444,9 @@ class CycleRunner:
         self.run_dir = Path(run_dir)
         self.cfg = config or CycleRunnerConfig()
         self.batch_mgr = BatchManager(self.cfg.batch)
+        if self.cfg.gpu_strict:
+            from fuel_cycle.gpu_transport import set_strict
+            set_strict(True)
 
         # Loaded lazily in run()
         self._positions: list[AssemblyPosition] = []
@@ -582,6 +592,8 @@ class CycleRunner:
             "depletion_backend": cfg.depletion_backend,
             "gpu_deplete_profile": cfg.gpu_deplete_profile if cfg.depletion_backend == "gpu" else None,
             "gpu_axial_profile": cfg.gpu_axial_profile if cfg.depletion_backend == "gpu" else None,
+            "gpu_trim_eps": cfg.gpu_trim_eps if cfg.depletion_backend == "gpu" else None,
+            "gpu_strict": cfg.gpu_strict,
             "search_model": "smeared" if self._smeared_search else "same",
             "k_target": cfg.k_target,
             "k_max": cfg.k_max,
@@ -696,7 +708,8 @@ class CycleRunner:
             )
             # ages dealt per 3-fold symmetry group, so whole groups discharge together
             symmetric_stagger(state.in_core, self._slot_qr,
-                              lambda t: self.cfg.batch.for_type(t).max_cycles_in_core)
+                              lambda t: self.cfg.batch.for_type(t).max_cycles_in_core,
+                              family=lambda t: "driver" if t in self._driver_types else "other")
             print(f"  Initialising fresh cycle state for '{state.loadout_name}' "
                   f"({len(state.in_core)} assemblies)")
         return state
@@ -800,6 +813,7 @@ class CycleRunner:
                   warm_inactive=cfg.warm_inactive, energies=GROUP_STRUCTURES[cfg.flux_groups],
                   direct_nuclides=cfg.flux_direct_nuclides, direct_reactions=cfg.flux_direct_reactions,
                   timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name, cards=cfg.gpu_cards,
+                  trim_eps=cfg.gpu_trim_eps,
                   axial_settings=({k: RUN_PROFILES[cfg.gpu_axial_profile][k]
                                    for k in ("particles", "batches", "inactive")}
                                   if cfg.gpu_axial_profile else None))
@@ -1498,6 +1512,9 @@ class CycleRunner:
         type_at = {(p.q, p.r): p.type for p in self._positions if p.type in bank}
         groups = symmetry_groups(slots)
         work = cycle_dir / "stuck_rod"
+        if self._smeared_search:   # pin-model zone materials -> the smeared copy (as _rod_search)
+            mats = Smearer(self._base_mats_dict).smear(
+                mats, {a: self._pin_lattices[state.in_core[a].assembly_type] for a in mats})
         rods_in = self._rods(1.0)
         self._search_kind = "stuck_rod"
         k_in, s_in, _ = self._search_keff(state.in_core, mats, rods_in, work / "all_in")
@@ -1774,6 +1791,14 @@ if __name__ == "__main__":
     ap.add_argument("--gpu-axial-profile", choices=list(RUN_PROFILES) + ["none"], default="gpu_axial",
                     help="statistics of the CPU power_axial companion run beside each GPU "
                          "beginning-of-step solve ('none': no axial power for GPU depletion runs)")
+    ap.add_argument("--gpu-trim-eps", type=float,
+                    help="GPU depletion: drop from each material's transport input the trace nuclides "
+                         "taking <= this share of its absorption and total rate (CRAM still depletes "
+                         "them; 1e-4 benchmarked; run dir gets __trim<eps>) (default: the loadout's "
+                         "fuel_cycle.gpu_trim_eps, else off)")
+    ap.add_argument("--gpu-strict", action=argparse.BooleanOptionalAction, default=None,
+                    help="no CPU fallback for any transport: wait for a GPU worker and resubmit failed "
+                         "jobs (2 retries), else stop the run (default: the loadout's fuel_cycle.gpu_strict, else off)")
     ap.add_argument("--rods", action=argparse.BooleanOptionalAction, default=None,
                     help="rod programme: move the control bank before every depletion step to "
                          "hold k = --rod-k-target (default: the loadout's fuel_cycle.rod_program)")
@@ -1806,6 +1831,10 @@ if __name__ == "__main__":
     rr_mode = pick(opts.reaction_rate_mode, "reaction_rate_mode", "flux" if dep_backend == "gpu" else "direct")
     if dep_backend == "gpu" and rr_mode != "flux":
         ap.error("--depletion-backend gpu needs --reaction-rate-mode flux (the fork can't afford direct tallies)")
+    trim_eps = pick(opts.gpu_trim_eps, "gpu_trim_eps", None)
+    trim_eps = float(trim_eps) if trim_eps else None
+    if trim_eps and dep_backend != "gpu":
+        ap.error("--gpu-trim-eps needs --depletion-backend gpu")
     flux_groups = pick(opts.flux_groups, "flux_groups", "ECCO-1968")
     direct_nucs = (opts.flux_direct_nuclides.split(",") if opts.flux_direct_nuclides
                    else mission.get("flux_direct_nuclides", []))
@@ -1818,7 +1847,8 @@ if __name__ == "__main__":
     detail = (("__pins" if pin_level else "") + (f"__z{n_zones}" if n_zones > 1 else "")
               + ("" if shuffle == "in_place" else f"__sh-{shuffle}")
               + ("__rods" if rod_program else "")
-              + ("__gpudep" if dep_backend == "gpu" else "__rrflux" if rr_mode == "flux" else ""))
+              + ("__gpudep" if dep_backend == "gpu" else "__rrflux" if rr_mode == "flux" else "")
+              + (f"__trim{trim_eps:.0e}" if trim_eps else ""))
     run_dir = opts.run_dir or (
         f"runs/{name}__cycles{detail}" if opts.profile == "standard"
         else f"runs/{name}__cycles{detail}__{opts.profile}"
@@ -1863,6 +1893,8 @@ if __name__ == "__main__":
         depletion_backend=dep_backend,
         gpu_deplete_profile=opts.gpu_deplete_profile,
         gpu_axial_profile=None if opts.gpu_axial_profile == "none" else opts.gpu_axial_profile,
+        gpu_trim_eps=trim_eps,
+        gpu_strict=bool(pick(opts.gpu_strict, "gpu_strict", False)),
     )
     print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "
           f"k target {cfg.k_target} (max {cfg.k_max})")

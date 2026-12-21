@@ -260,16 +260,28 @@ def apply_plan(plan: ShufflePlan, in_core: dict, slot_qr: dict) -> None:
         raise RuntimeError(f"shuffle left assemblies in slots marked fresh: {sorted(clash)}")
 
 
-def symmetric_stagger(in_core: dict, slot_qr: dict, n_batches) -> None:
+def symmetric_stagger(in_core: dict, slot_qr: dict, n_batches, family=None) -> None:
     """
     Startup ages dealt per symmetry group (all three members get the same age),
     round-robin within each type, ring by ring, so every refuelling discharges
     whole groups.  n_batches: assembly type -> max_cycles_in_core.
+
+    family: assembly type -> key (e.g. "driver"/"blanket"); types sharing a key and a
+    batch count share one tally of groups per age, and each type's round-robin starts at
+    the age with the fewest groups so far.  Without it (before 2026-12-21) every type
+    started at age 0, so each type's leftover groups piled into the same batches:
+    the PRISM drivers (4 inner + 32 outer groups) reloaded 11/12/13 groups in turn and
+    EOEC k swung with that 3-cycle period in every shuffle strategy.
     """
     by_slot = {e.position_id: e for e in in_core.values()}
+    tally: dict = {}
     for t in sorted({e.assembly_type for e in in_core.values()}):
         t_slots = {s: slot_qr[s] for s, e in by_slot.items() if e.assembly_type == t}
         n = n_batches(t)
+        counts = tally.setdefault((family(t) if family else t, n), [0] * n)
+        start = min(range(n), key=lambda a: (counts[a], a))
         for i, g in enumerate(symmetry_groups(t_slots)):
+            age = (start + i) % n
+            counts[age] += 1
             for s in g:
-                by_slot[s].cycles_in_core = i % n
+                by_slot[s].cycles_in_core = age

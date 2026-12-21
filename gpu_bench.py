@@ -80,6 +80,16 @@ TARGETS = {
               "docker": ["--device", "/dev/dri/by-path/pci-0000:a8:00.0-render",
                          "--cpuset-cpus", "24-47,72-95", "--cpuset-mems", "1"],
               "xs_dir": "/opt/data/openmc/xs"},
+    # B60s in compute1 (2026-12-20; 2x Xeon 8153, 16 cores/socket), over the 100G link as prism.
+    # Its card0 is a GT 1030 for the console: always address the B60s by PCI path.
+    "c1-b60-0": {"kind": "gpu", "host": "compute1", "image": "prism-openmc-gpu:intel", "node": 0, "pci": "0000:75:00.0",
+                 "docker": ["--device", "/dev/dri/by-path/pci-0000:75:00.0-render",
+                            "--cpuset-cpus", "0-15,32-47", "--cpuset-mems", "0"],
+                 "xs_dir": "/opt/data/openmc/xs", "workdir": "gpu_bench"},
+    "c1-b60-1": {"kind": "gpu", "host": "compute1", "image": "prism-openmc-gpu:intel", "node": 1, "pci": "0000:a8:00.0",
+                 "docker": ["--device", "/dev/dri/by-path/pci-0000:a8:00.0-render",
+                            "--cpuset-cpus", "16-31,48-63", "--cpuset-mems", "1"],
+                 "xs_dir": "/opt/data/openmc/xs", "workdir": "gpu_bench"},
 }
 
 
@@ -238,6 +248,11 @@ def run(name: str, tname: str, force: bool) -> None:
                   "-w /work " + shlex.join(["-v", f"{target['xs_dir']}:/xs:ro",
                                             "-e", f"OPENMC_CROSS_SECTIONS={XS}", target["image"], "openmc"]))
         if host:
+            # --device can't take the by-path name (colons): resolve it on the remote host
+            for a in target["docker"]:
+                if a.startswith("/dev/dri/by-path/"):
+                    docker = docker.replace(shlex.quote(a), f'"$(readlink -f {a})"')
+            docker = docker.replace("docker run --rm ", f"docker run --rm --name gpubench-{name.replace('__', '-')}-{tname} ", 1)
             subprocess.run(["ssh", host, f"mkdir -p {wd}/case"], check=True)
             subprocess.run(["rsync", "-a", "--delete", f"{cdir / 'v013'}/", f"{host}:{wd}/case/"], check=True)
             remote = f"cd {wd} && rm -rf {tname} && mkdir {tname} && cp case/*.xml {tname}/ && cd {tname} && {docker}"

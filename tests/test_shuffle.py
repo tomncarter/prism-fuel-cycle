@@ -49,6 +49,20 @@ def test_symmetric_stagger_gives_whole_groups():
         assert len(ages) <= 1
 
 
+def test_symmetric_stagger_balances_driver_batches():
+    """Inner + outer driver groups per age differ by at most one (36 groups -> 12/12/12)."""
+    positions, _ = load_core(LOADOUT)
+    fuel = [p for p in positions if p.type in DRIVERS]
+    slot_qr = {p.material_id: (p.q, p.r) for p in fuel}
+    in_core = {p.material_id: InCoreEntry(p.material_id, p.q, p.r, p.type, 0, position_id=p.material_id)
+               for p in fuel}
+    symmetric_stagger(in_core, slot_qr, lambda t: 3, family=lambda t: "driver")
+    per_age = [0, 0, 0]
+    for e in in_core.values():
+        per_age[e.cycles_in_core] += 1
+    assert max(per_age) - min(per_age) <= 3, per_age     # at most one 3-assembly group apart
+
+
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_plan_conserves_slots(strategy):
     in_core, slot_qr, slot_type, power = _core()

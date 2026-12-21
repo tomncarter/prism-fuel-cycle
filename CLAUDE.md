@@ -77,6 +77,8 @@ model at `search_profile`. Each continued step does a fresh BOS transport at the
 the bank holds. Writes `cycle_NNN/rod_program.json`; records `rod_insertion` (per step) and
 `boec_search_keff` (BOC search k at the chosen position, which the pin/smeared bias uses with rods in).
 B4C is not depleted.
+Before 2026-12-21 the stuck-rod check in pin-level runs fed unsmeared pin materials to the smeared model
+(k ≈ 1.5, e.g. jobq #54 cycles 3–4 `stuck_rod.json`); loading checks (non-pin) were unaffected.
 Stuck-rod check (T3.6, 2026-12-19; `stuck_rod_check`/`stuck_rod_margin_pcm` in the loadout's `fuel_cycle`, `--no-stuck-rod`,
 `--stuck-rod-margin-pcm`, default 1000 pcm, assumed): at every BOC the runner puts the whole bank in except one rod held
 out (its own universe `u_absorber_<type>_stuck`, `CycleRunner._stuck_slot`), one rod per 120° group (3 for the 9-rod
@@ -134,7 +136,9 @@ fresh fuel (52 % of fresh drivers' neighbours fresh vs 13 % in place) and peaked
 `--no-shuffle-screen` = old behaviour; states from before keep it on resume (`CycleState.shuffle_screen`). The old
 sorted run is `runs/prism_breakeven_k103__cycles__sh-flatten__cycle`, the screened one `...__sh-flatten-screen__cycle`.
 New runs deal startup ages per symmetry group (`symmetric_stagger`), so they differ from pre-2026-12-04
-runs even in place. Each refuelling writes `cycle_NNN/shuffle.json`; each cycle writes
+runs even in place. Since 2026-12-21 the deal balances groups per age across a family (drivers: 4 inner + 32 outer groups
+→ 12/12/12; before, every type started at age 0, so reloads went 11/12/13 driver groups and EOEC k
+swung with a 3-cycle period, +150–450 pcm in the 13-group cycles, in every strategy). Older runs keep their ages on resume. Each refuelling writes `cycle_NNN/shuffle.json`; each cycle writes
 `cycle_NNN/positions.json` (assembly → slot), which `burnup_map`/`article_figures` use because material
 names keep the slot an assembly was loaded in. State tracks FIMA per assembly and power per slot.
 ```bash
@@ -166,6 +170,19 @@ cores** (2026-12-15, breakeven_k103 one cycle: U238 capture +9%, Pu239 productio
 no URR self-shielding); hybrid (12 actinides' fission + (n,γ) tallied directly) matches direct within 0.3%.
 `FluxCollapseHelper` tallies `reactions` × `nuclides` — nuclides alone tally nothing.
 GPU status, benchmarks, limits and open items: `docs/GPU.md`.
+Strict GPU mode (`--gpu-strict` or `fuel_cycle.gpu_strict`, 2026-12-21; `gpu_transport.set_strict`, env
+`PRISM_GPU_STRICT=1`): no transport ever falls back to the CPU. `submit` waits for a worker heartbeat (up to 12 h),
+resubmits a failed/timed-out job twice, then raises `GPUStrictError` (not a `GPUUnavailable`, so no caller catches it):
+the run stops and resumes with `jobq.py restart`. Physics unchanged, so the run dir name is too.
+Nuclide trimming (`--gpu-trim-eps 1e-4` or `fuel_cycle.gpu_trim_eps`, off by default; run dir `__trim1e-04`;
+`fuel_cycle/nuclide_trim.py`, 2026-12-20): each GPU depletion solve's transport input drops, per material, the trace
+nuclides that together take <= eps of its absorption and of its total rate, ranked with the previous solve's flux
+(`gpu_deplete/last_statepoint.h5` for a fresh operator; none = untrimmed). CRAM and the flux collapse keep every
+nuclide; the direct nuclides are never dropped. `bench/nuclide_trim.py` (pins+z5, cycle-2 EOC, one B60): 1e-4 keeps
+123 of 534 per material, 2.29x faster, k +16 +- 13 pcm, direct rates within ~0.1 %, XS read 40 -> 11 s.
+Multi-host MPI (experimental, not in gpuq): `deploy/gpu_mpi.sh -l c2x1|c2x2|all4 WORKDIR` runs the fork over
+1, 2 or all 4 B60s (2 + 2 with compute1 over the 100G link; Hydra bootstrap `deploy/hydra_bootstrap.sh`).
+t1: 4 cards 2.75x one card, identical k and tallies.
 `--gpu-cards 2` splits every GPU transport (searches and depletion) over both B60s (MPI image
 `prism-openmc-gpu:intel-mpi`; gpuq runs jobs strictly in order). `jobq.py add` predicts the run dir without
 `__gpudep`/`__rrflux`: pass `--run-dir` when a CPU twin of the run exists, or jobq holds the job.

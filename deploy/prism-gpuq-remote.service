@@ -1,0 +1,25 @@
+# systemd user unit for a second-host GPU worker (gpuq.py run) on compute1, as user prism
+# (linger on), with compute2's repo NFS-mounted at ~prism/prism-fuel-cycle
+# (deploy/setup_second_host.sh nfs-server / nfs-client).  Claims carry the host name, so this
+# worker and compute2's share runs/*/gpu_spool/ safely (see gpuq.py docstring).
+# The repo's logs/ belongs to tom (root_squash, other uid), so the log stays in prism's home.
+# Install (on compute1, as prism):
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/prism-fuel-cycle/deploy/prism-gpuq-remote.service ~/.config/systemd/user/prism-gpuq.service
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-gpuq
+#   tail -f ~/gpuq.log
+[Unit]
+Description=PRISM GPU worker, second host (NFS-mounted repo)
+After=docker.service network-online.target
+
+[Service]
+WorkingDirectory=%h/prism-fuel-cycle
+ExecStart=/usr/bin/python3 %h/prism-fuel-cycle/gpuq.py run --interval 2
+StandardOutput=append:%h/gpuq.log
+StandardError=inherit
+KillMode=process
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

@@ -13,7 +13,8 @@ transport is handed over through a spool directory under the run:
 submit() exports the model, converts it (fuel_cycle.gpu_xml; source files lose/regain the
 0.15 `time` field), waits for result.json and returns k, 1σ and the output fission source in
 0.15 format.  It raises GPUUnavailable when no worker has a fresh heartbeat or the job fails
-or times out, so callers can fall back to the CPU.
+or times out, so callers can fall back to the CPU; in strict mode (set_strict, PRISM_GPU_STRICT)
+it waits and retries instead and raises GPUStrictError, which no caller turns into a CPU run.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ import h5py
 from fuel_cycle.gpu_xml import ConversionError, filter_tallies, material_nuclides, settings_to_v013
 
 HEARTBEAT = "queue/gpuq_heartbeat.json"   # relative to the repo root, written by gpuq.py
+HEARTBEAT_DIR = "queue/gpuq"                # per-host heartbeats (several gpuq workers)
 HEARTBEAT_MAX_AGE_S = 120.0
 
 
@@ -39,17 +41,41 @@ class GPUUnavailable(RuntimeError):
     pass
 
 
+class GPUStrictError(RuntimeError):
+    """Strict mode: the GPU could not run a transport (retries spent, model not convertible).
+    Not a GPUUnavailable, so no caller catches it and falls back to the CPU: the run stops and
+    resumes later (jobq.py restart)."""
+
+
+# Strict mode (cycle_runner --gpu-strict / fuel_cycle.gpu_strict, or PRISM_GPU_STRICT=1): never
+# fall back to the CPU.  submit() waits for a worker heartbeat instead of raising, keeps a queued
+# job waiting through a worker restart, resubmits a failed or timed-out job STRICT_RETRIES times,
+# then raises GPUStrictError.
+STRICT = os.environ.get("PRISM_GPU_STRICT", "") not in ("", "0")
+STRICT_RETRIES = 2
+STRICT_WAIT_S = 12 * 3600.0     # longest wait for a worker heartbeat before giving up
+
+
+def set_strict(on: bool = True) -> None:
+    global STRICT
+    STRICT = bool(on)
+
+
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
 def worker_alive(root: Optional[Path] = None) -> bool:
-    hb = (root or repo_root()) / HEARTBEAT
-    try:
-        doc = json.loads(hb.read_text())
-    except (OSError, ValueError):
-        return False
-    return time.time() - float(doc.get("time", 0)) < HEARTBEAT_MAX_AGE_S and doc.get("cards", 0) > 0
+    """A gpuq worker on any host (queue/gpuq/<host>.json, or the single-host file) is fresh."""
+    root = root or repo_root()
+    for hb in [root / HEARTBEAT, *sorted((root / HEARTBEAT_DIR).glob("*.json"))]:
+        try:
+            doc = json.loads(hb.read_text())
+        except (OSError, ValueError):
+            continue
+        if time.time() - float(doc.get("time", 0)) < HEARTBEAT_MAX_AGE_S and doc.get("cards", 0) > 0:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- source files
@@ -144,6 +170,39 @@ def prepare_job(xml_dir: Path, job_dir: Path, source: Optional[Path], write_sour
 def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out: Optional[Path] = None,
            timeout_s: float = 6 * 3600, poll_s: float = 2.0, label: str = "",
            tallies: str = "none", statepoint_out: Optional[Path] = None, cards: int = 1) -> dict:
+    """submit_once(), or in strict mode (STRICT) with waits and retries and no GPUUnavailable."""
+    kw = dict(source=source, source_out=source_out, timeout_s=timeout_s, poll_s=poll_s, label=label,
+              tallies=tallies, statepoint_out=statepoint_out, cards=cards)
+    if not STRICT:
+        return submit_once(xml_dir, spool, **kw)
+    last = None
+    for attempt in range(STRICT_RETRIES + 1):
+        _wait_for_worker()
+        try:
+            return submit_once(xml_dir, spool, **kw)
+        except GPUUnavailable as e:
+            if "not convertible" in str(e):
+                raise GPUStrictError(str(e)) from e
+            last = e
+            print(f"  WARNING: GPU transport attempt {attempt + 1}/{STRICT_RETRIES + 1} failed ({e}); "
+                  + ("resubmitting" if attempt < STRICT_RETRIES else "giving up (strict: no CPU fallback)"),
+                  flush=True)
+    raise GPUStrictError(f"GPU transport failed {STRICT_RETRIES + 1} times: {last}") from last
+
+
+def _wait_for_worker(poll_s: float = 30.0) -> None:
+    t0 = time.time()
+    while not worker_alive():
+        if time.time() - t0 > STRICT_WAIT_S:
+            raise GPUStrictError(f"no GPU worker heartbeat for {STRICT_WAIT_S / 3600:.0f} h")
+        if int(time.time() - t0) % 600 < poll_s:
+            print("  waiting for a GPU worker heartbeat (strict mode: no CPU fallback)", flush=True)
+        time.sleep(poll_s)
+
+
+def submit_once(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out: Optional[Path] = None,
+                timeout_s: float = 6 * 3600, poll_s: float = 2.0, label: str = "",
+                tallies: str = "none", statepoint_out: Optional[Path] = None, cards: int = 1) -> dict:
     """
     Run the exported model in xml_dir on a GPU; block until done.  Returns result.json
     (k, k_sd, card, ...).  With source_out, the final fission source is written there in 0.15
@@ -171,7 +230,7 @@ def submit(xml_dir: Path, spool: Path, source: Optional[Path] = None, source_out
         if time.time() - t0 > timeout_s:
             (job / "cancel").touch()
             raise GPUUnavailable(f"GPU job {job.name} timed out after {timeout_s:.0f} s")
-        if not (job / "claim").exists() and not worker_alive(root):
+        if not STRICT and not (job / "claim").exists() and not worker_alive(root):
             raise GPUUnavailable("GPU worker heartbeat lost before the job was claimed")
         time.sleep(poll_s)
     t_done = time.time()
@@ -214,7 +273,7 @@ def run_keffs(jobs: list, backend: str = "cpu", spool: Optional[Path] = None,
     if backend == "gpu":
         if spool is None:
             raise ValueError("backend 'gpu' needs a spool directory")
-        if not worker_alive():
+        if not worker_alive() and not STRICT:
             print("  WARNING: no GPU worker (gpuq.py) heartbeat; running on the CPU")
         else:
             from concurrent.futures import ThreadPoolExecutor, as_completed

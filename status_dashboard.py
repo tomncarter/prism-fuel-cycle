@@ -680,6 +680,11 @@ CONTROL_TOKEN: str | None = None
 # to it on the host the page was loaded from; --jupyter-port 0 drops the link.
 JUPYTER_CONTAINER = "prism-jupyter"
 JUPYTER_PORT = 8888
+# Grafana (deploy/prism-monitoring.service, on this host) holds the time series and logs; the header
+# links to it the same way (--grafana-port 0 drops the link).  The stack's prism_exporter runs in a
+# prism-openmc container (compose project prism-monitoring), which containers() skips.
+GRAFANA_PORT = 3000
+MONITORING_PREFIX = "prism-monitoring-"
 SHUFFLES = ("in_place", "out_in", "low_leakage", "flatten")   # fuel_cycle.shuffle.STRATEGIES
 
 
@@ -719,7 +724,8 @@ def containers() -> list[dict]:
         return []
     out = []
     for d in docs:
-        if d.get("Name", "").lstrip("/") == JUPYTER_CONTAINER:
+        if d.get("Name", "").lstrip("/") == JUPYTER_CONTAINER \
+                or d.get("Name", "").lstrip("/").startswith(MONITORING_PREFIX):
             continue
         cmd = d.get("Config", {}).get("Cmd") or []
         inner = cmd[cmd.index("--") + 1:] if "--" in cmd else cmd
@@ -1193,7 +1199,10 @@ def build_html(refresh: int | None = None, msg: str = "", ok: bool = True) -> st
            + (f" · refreshes every {refresh} s" if refresh else "")
            + (f" · <a id='jupyter' href='http://localhost:{JUPYTER_PORT}/lab' target='_blank'>JupyterLab ↗</a>"
               f"<script>document.getElementById('jupyter').hostname=location.hostname</script>"
-              if JUPYTER_PORT else "") + "</div>"
+              if JUPYTER_PORT else "")
+           + (f" · <a id='grafana' href='http://localhost:{GRAFANA_PORT}/' target='_blank'>Grafana ↗</a>"
+              f"<script>document.getElementById('grafana').hostname=location.hostname</script>"
+              if GRAFANA_PORT else "") + "</div>"
            + (f"<div class='flash{'' if ok else ' err'}'>{esc(msg)}</div>" if msg else "")]
 
     # ---- system
@@ -1383,12 +1392,15 @@ def main():
     ap.add_argument("--out", default="dashboard.html", help="snapshot path when not serving")
     ap.add_argument("--mem-peak-gbs", type=float,
                     help="per-socket DRAM peak for the bandwidth bar (e.g. 140.8 = 6 x DDR4-2933)")
+    ap.add_argument("--grafana-port", type=int, default=3000,
+                    help="Grafana port on this host for the header link (0 = no link)")
     ap.add_argument("--jupyter-port", type=int, default=8888,
                     help="port of the JupyterLab server linked in the header (0 = no link)")
     opts = ap.parse_args()
-    global MEM_PEAK_GBS, JUPYTER_PORT
+    global MEM_PEAK_GBS, JUPYTER_PORT, GRAFANA_PORT
     MEM_PEAK_GBS = opts.mem_peak_gbs
     JUPYTER_PORT = opts.jupyter_port
+    GRAFANA_PORT = opts.grafana_port
     if opts.serve:
         global CONTROL_TOKEN
         CONTROL_TOKEN = None if opts.read_only else secrets.token_urlsafe(24)

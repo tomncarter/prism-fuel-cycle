@@ -1,0 +1,22 @@
+# Scraped from compute2 (host network).  compute1 is reached over the 100G link.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - {targets: ["127.0.0.1:9100"], labels: {host: compute2}}
+      - {targets: ["10.100.0.2:9100"], labels: {host: compute1}}
+
+  - job_name: prism
+    scrape_interval: 10s
+    static_configs:
+      - {targets: ["127.0.0.1:9101"], labels: {exporter_host: compute2}}
+      - {targets: ["10.100.0.2:9101"], labels: {exporter_host: compute1}}
+
+  - job_name: monitoring
+    static_configs:
+      - {targets: ["127.0.0.1:9090"], labels: {host: compute2, service: prometheus}}
+      - {targets: ["127.0.0.1:3100"], labels: {host: compute2, service: loki}}
+      - {targets: ["127.0.0.1:3000"], labels: {host: compute2, service: grafana}}

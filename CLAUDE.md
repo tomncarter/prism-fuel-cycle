@@ -241,6 +241,25 @@ command from validated fields only and calls `jobq.py add`). POSTs need the per-
 the page (anti-CSRF); docker/jobq calls go through `sg docker` when the process lacks the group.
 POST actions are logged to the dashboard's stdout.
 
+Monitoring (2026-12-22; `monitoring/`, `deploy/prism-monitoring.service`, a user unit on every host whose
+`~/.config/prism-monitoring/env` picks the role): compute2 runs Prometheus :9090 (400 d), Loki :3100 (90 d) and
+Grafana :3000 (anonymous read-only, admin password in the env file; the status dashboard header links to it); every
+host runs node_exporter :9100, Alloy (logs → Loki: compute2 ships the repo's `logs/*.log` and its journal, compute1
+its `~/gpuq.log`/`~/jobq.log` and journal; OpenMC batch lines and IDWarnings dropped) and
+`monitoring/prism_exporter.py` :9101 (stdlib, in the `prism-openmc` image as root with host PID/cgroup namespaces):
+B60 sysfs/fdinfo metrics (the dashboard's readers), per-container memory/peak/CPU/IO from cgroup v2 (cAdvisor 0.52
+can't read Docker 29's image store), and `prism_histories_total{host,backend,kind}` counted from the batch lines of
+GPU solves (gpuq spool, owned by the claim's host) and CPU axial companions (owned by the jobq job whose argv matches
+`run_config.json`); `rate()` = particles per second, lifetime totals in `monitoring/state/<host>.json` (git-ignored).
+`--cluster` (compute2 only) adds jobq/gpuq queues and each active run's cycle, transports, bank, k and stuck-rod
+margins. Compose containers have no `docker run` client, so jobq ignores them; the dashboard skips `prism-monitoring-*`.
+Dashboards are generated: edit `monitoring/build_dashboards.py`, run it (Grafana reloads within 30 s). All containers
+use the host network; Prometheus scrapes compute1 over 10.100.0.2.
+```bash
+python3 monitoring/build_dashboards.py
+docker compose -f monitoring/compose.yml [--profile server] ps|logs   # with the env file's variables
+```
+
 JupyterLab (always on, port 8888): `deploy/prism-jupyter.service` runs `jupyter lab` in the
 `prism-openmc` image as you (repo at `/work`, XS/chain mounted, 4 threads, not NUMA-pinned). Token in
 `~/.config/prism-jupyter/env`; install steps in the unit file. The dashboard header links to it

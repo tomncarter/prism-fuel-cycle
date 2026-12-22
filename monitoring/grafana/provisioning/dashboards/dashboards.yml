@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: prism
+    folder: PRISM
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false     # edit monitoring/build_dashboards.py and rerun it instead
+    updateIntervalSeconds: 30
+    options: {path: /var/lib/grafana/dashboards}

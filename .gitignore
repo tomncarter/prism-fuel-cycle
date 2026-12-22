@@ -49,3 +49,6 @@ queue/
 
 # gpu_bench.py cases and results
 bench/
+
+# Monitoring exporter state (lifetime counters)
+monitoring/state/

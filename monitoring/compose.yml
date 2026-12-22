@@ -1,0 +1,124 @@
+# PRISM monitoring: Prometheus + Loki + Grafana on the server host (compute2), agents on every host.
+#
+#   server host:  docker compose -f monitoring/compose.yml --profile server up -d
+#   other hosts:  docker compose -f monitoring/compose.yml up -d
+#
+# (deploy/prism-monitoring.service sets the variables below and runs the right one.)
+# Every container uses the host network, so node_exporter sees the real NICs and Prometheus
+# scrapes the other host over the 100G link (10.100.0.x).  Ports: Grafana 3000, Prometheus 9090,
+# Loki 3100, node_exporter 9100, prism_exporter 9101, Alloy UI 127.0.0.1:12345.
+#
+#   PRISM_HOST      short host name (labels)                   default compute2
+#   PRISM_REPO      the repo on this host                       default /home/tom/prism-fuel-cycle
+#   PRISM_HOME      this user's home (compute1's gpuq/jobq logs live there)
+#   EXPORTER_ARGS   "--cluster" on exactly one host             default ""
+#   ALLOY_CONFIG    server.alloy | agent.alloy                  default agent.alloy
+#   LOKI_URL        Loki push URL                               default http://10.100.0.1:3100/loki/api/v1/push
+#   GF_ADMIN_PASSWORD  Grafana admin password (server only; ~/.config/prism-grafana/env)
+name: prism-monitoring
+
+x-common: &common
+  restart: unless-stopped
+  network_mode: host
+  security_opt: [label=disable]   # SELinux: read host /proc, /sys, logs without relabelling the repo
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
+services:
+  node-exporter:
+    <<: *common
+    image: prom/node-exporter:v1.9.1
+    pid: host
+    volumes: ["/:/host:ro,rslave"]
+    command:
+      - --path.rootfs=/host
+      - --web.listen-address=:9100
+      - --collector.meminfo_numa
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|host/run|var/lib/docker|home/container-storage/.+)($$|/)
+
+  prism-exporter:
+    <<: *common
+    image: prism-openmc
+    entrypoint: ["python3", "/repo/monitoring/prism_exporter.py"]
+    command: ["--port", "9101", "${EXPORTER_ARGS:-}"]
+    user: "0:0"
+    pid: host
+    cgroup: host                    # per-container memory/CPU/IO from the host's cgroup tree
+    cap_add: [SYS_PTRACE]           # read every container's DRM fdinfo (VRAM per container)
+    environment: {PRISM_HOST: "${PRISM_HOST:-compute2}"}
+    volumes:
+      - ${PRISM_REPO:-/home/tom/prism-fuel-cycle}:/repo
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    stop_grace_period: 20s
+
+  alloy:
+    <<: *common
+    image: grafana/alloy:v1.10.0
+    user: "0:0"
+    environment:
+      PRISM_HOST: "${PRISM_HOST:-compute2}"
+      LOKI_URL: "${LOKI_URL:-http://10.100.0.1:3100/loki/api/v1/push}"
+    volumes:
+      - ./alloy:/etc/alloy:ro
+      - ${PRISM_REPO:-/home/tom/prism-fuel-cycle}/logs:/repo-logs:ro
+      - ${PRISM_HOME:-/home/tom}:/hosthome:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - alloy-data:/var/lib/alloy
+    command:
+      - run
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --storage.path=/var/lib/alloy
+      - /etc/alloy/${ALLOY_CONFIG:-agent.alloy}
+
+  prometheus:
+    <<: *common
+    profiles: [server]
+    image: prom/prometheus:v3.5.0
+    user: "0:0"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=400d
+      - --storage.tsdb.retention.size=30GB
+      - --web.listen-address=:9090
+      - --web.enable-lifecycle
+
+  loki:
+    <<: *common
+    profiles: [server]
+    image: grafana/loki:3.5.3
+    user: "0:0"
+    volumes:
+      - ./loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    command: ["-config.file=/etc/loki/loki.yml"]
+
+  grafana:
+    <<: *common
+    profiles: [server]
+    image: grafana/grafana:13.4.0
+    user: "0:0"
+    environment:
+      GF_SERVER_HTTP_PORT: "3000"
+      GF_SECURITY_ADMIN_PASSWORD: "${GF_ADMIN_PASSWORD:-}"   # set in the server env file (agents leave it empty)
+      GF_AUTH_ANONYMOUS_ENABLED: "true"        # LAN read-only viewing, like the status dashboard
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: dark
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/prism-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana-state
+    # dashboards are provisioned from the repo; users/sessions live in the volume
+    entrypoint: ["sh", "-c", "export GF_PATHS_DATA=/var/lib/grafana-state; exec /run.sh"]
+
+volumes:
+  prometheus-data:
+  loki-data:
+  grafana-data:
+  alloy-data:

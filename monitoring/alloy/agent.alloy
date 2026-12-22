@@ -1,0 +1,59 @@
+// compute1 (and any other agent host): its gpuq/jobq service logs in the home directory and its journal.
+// The repo's logs/ is shared over NFS and shipped by the server host only.
+
+loki.write "loki" {
+  endpoint { url = sys.env("LOKI_URL") }
+  external_labels = { host = sys.env("PRISM_HOST") }
+}
+
+// OpenMC batch lines and IDWarning noise carry nothing the metrics don't already have.
+loki.process "clean" {
+  stage.drop { expression = "^\\s+\\d+/\\d+\\s+[\\d.]+" }
+  stage.drop { expression = "IDWarning" }
+  stage.drop { expression = "^\\s*$" }
+  forward_to = [loki.write.loki.receiver]
+}
+
+local.file_match "home_logs" {
+  path_targets = [{ "__path__" = "/hosthome/*.log", "source" = "home" }]
+  sync_period = "30s"
+}
+
+discovery.relabel "home_logs" {
+  targets = local.file_match.home_logs.targets
+  rule {
+    source_labels = ["__path__"]
+    regex         = ".*/([^/]+)\\.log"
+    target_label  = "log"
+  }
+}
+
+loki.source.file "home_logs" {
+  targets       = discovery.relabel.home_logs.output
+  forward_to    = [loki.process.clean.receiver]
+  tail_from_end = true
+}
+
+loki.relabel "journal" {
+  forward_to = []
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__systemd_user_unit"]
+    target_label  = "user_unit"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "journal" {
+  path          = "/run/log/journal"
+  max_age       = "12h"
+  relabel_rules = loki.relabel.journal.rules
+  labels        = { source = "journal" }
+  forward_to    = [loki.process.clean.receiver]
+}

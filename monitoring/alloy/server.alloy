@@ -1,0 +1,59 @@
+// compute2: the repo's logs/ (job logs of both hosts land there over NFS, plus gpuq, dashboard,
+// process_new_runs, backup) and this host's journal (the user units' stdout: jobq, dashboard...).
+
+loki.write "loki" {
+  endpoint { url = sys.env("LOKI_URL") }
+  external_labels = { host = sys.env("PRISM_HOST") }
+}
+
+// OpenMC batch lines and IDWarning noise carry nothing the metrics don't already have.
+loki.process "clean" {
+  stage.drop { expression = "^\\s+\\d+/\\d+\\s+[\\d.]+" }
+  stage.drop { expression = "IDWarning" }
+  stage.drop { expression = "^\\s*$" }
+  forward_to = [loki.write.loki.receiver]
+}
+
+local.file_match "repo_logs" {
+  path_targets = [{ "__path__" = "/repo-logs/*.log", "source" = "repo" }]
+  sync_period = "30s"
+}
+
+discovery.relabel "repo_logs" {
+  targets = local.file_match.repo_logs.targets
+  rule {
+    source_labels = ["__path__"]
+    regex         = ".*/([^/]+)\\.log"
+    target_label  = "log"
+  }
+}
+
+loki.source.file "repo_logs" {
+  targets       = discovery.relabel.repo_logs.output
+  forward_to    = [loki.process.clean.receiver]
+  tail_from_end = true
+}
+
+loki.relabel "journal" {
+  forward_to = []
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__systemd_user_unit"]
+    target_label  = "user_unit"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "journal" {
+  path          = "/run/log/journal"
+  max_age       = "12h"
+  relabel_rules = loki.relabel.journal.rules
+  labels        = { source = "journal" }
+  forward_to    = [loki.process.clean.receiver]
+}

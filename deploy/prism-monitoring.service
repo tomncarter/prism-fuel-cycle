@@ -1,0 +1,38 @@
+# systemd user unit: the monitoring stack (monitoring/compose.yml).  On the server host (compute2):
+# Prometheus :9090, Loki :3100, Grafana :3000 plus the agents; on other hosts only the agents
+# (node_exporter :9100, cAdvisor :8088, prism_exporter :9101, Alloy shipping logs to Loki).
+# Install (per host; the env file says which role it plays):
+#   mkdir -p ~/.config/prism-monitoring && chmod 700 ~/.config/prism-monitoring
+#   compute2:  cat > ~/.config/prism-monitoring/env <<END
+#              PRISM_HOST=compute2
+#              PRISM_REPO=$HOME/prism-fuel-cycle
+#              PRISM_HOME=$HOME
+#              COMPOSE_PROFILES=server
+#              EXPORTER_ARGS=--cluster
+#              ALLOY_CONFIG=server.alloy
+#              LOKI_URL=http://127.0.0.1:3100/loki/api/v1/push
+#              GF_ADMIN_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')
+#              END
+#   compute1:  the same with PRISM_HOST=compute1, COMPOSE_PROFILES= , EXPORTER_ARGS= ,
+#              ALLOY_CONFIG=agent.alloy, LOKI_URL=http://10.100.0.1:3100/loki/api/v1/push, no password
+#   chmod 600 ~/.config/prism-monitoring/env
+#   cp deploy/prism-monitoring.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now prism-monitoring
+#   (loginctl enable-linger so it starts at boot; the containers restart themselves anyway)
+# Grafana: http://<compute2>:3000 (anonymous read-only; admin / GF_ADMIN_PASSWORD to edit).
+# Dashboards come from monitoring/build_dashboards.py; rerun it after editing.
+[Unit]
+Description=PRISM monitoring (Prometheus/Loki/Grafana/exporters)
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/prism-fuel-cycle
+EnvironmentFile=%h/.config/prism-monitoring/env
+ExecStart=/usr/bin/sg docker -c "docker compose -f monitoring/compose.yml up -d --remove-orphans"
+ExecStop=/usr/bin/sg docker -c "docker compose -f monitoring/compose.yml down"
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

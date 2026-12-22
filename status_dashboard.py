@@ -591,7 +591,10 @@ def tests(run: dict, targets: dict) -> list[tuple[str, str, str]]:
         out.append(("T3.6", "pass" if ok else "fail",
                     f"worst shutdown margin {w['stuck_rod_margin_pcm']:.0f} ± {sd:.0f} pcm with rod "
                     f"({w.get('stuck_rod_slot')}) stuck out, cycle {w['cycle']} (need {need:.0f}; "
-                    f"{len(sr)} cycle(s) checked)"))
+                    f"{len(sr)} cycle(s) checked)"
+                    + (f"; end of absorber life (-{float(run['cfg'].get('stuck_rod_eol_allowance_pcm') or 1500):.0f} "
+                       f"pcm, reported only): {w['stuck_rod_margin_eol_pcm']:.0f} pcm"
+                       if w.get("stuck_rod_margin_eol_pcm") is not None else "")))
 
     if rec:
         kmax = max(r["boec_keff"] for r in rec)

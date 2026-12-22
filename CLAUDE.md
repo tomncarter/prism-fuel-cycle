@@ -84,7 +84,11 @@ Stuck-rod check (T3.6, 2026-12-19; `stuck_rod_check`/`stuck_rod_margin_pcm` in t
 out (its own universe `u_absorber_<type>_stuck`, `CycleRunner._stuck_slot`), one rod per 120° group (3 for the 9-rod
 bank) plus all-in, on the search model with the pin/smeared bias; writes `cycle_NNN/stuck_rod.json` and the cycle
 record's `stuck_rod_*`/`bank_in_k`. `loading_check` runs it too and reports `k_stuck_rod_max`, the highest bank-out
-BOC k that keeps the margin (`stuck_rod_ok` per length). Reload targets (2026-12-19): reactor-Pu 1.04, HALEU
+BOC k that keeps the margin (`stuck_rod_ok` per length). End-of-life view (2026-12-21, reported only, never judged): B4C isn't depleted, so each
+result also gives `margin_eol_pcm` = margin − `stuck_rod_eol_allowance_pcm` (default 1500, assumed from INL/CON-18-45489,
+the VTR rod study: −1050…−1782 pcm at end of absorber life; `geometry/absorbers.py` docstring), `pass_eol`, the cycle
+record's `stuck_rod_margin_eol_pcm`, and loading_check's `k_stuck_rod_max_eol`/`stuck_rod_ok_eol`. Campaign loadouts
+(`*_k103_rods`) use `control_37` at 90 % B-10 since 2026-12-21. Reload targets (2026-12-19): reactor-Pu 1.04, HALEU
 once-through 1.055, HALEU→EG24 1.06 (k_max +0.01); the other missions stay at 1.03. Needs pinned absorbers: `prism_<mission>_k103_rods.json` (all seven missions)
 (rod programme + `low_leakage` shuffle on). Depletable fuel materials get fixed ids
 (`_pin_material_ids`: reuse the cycle's `materials.xml`, else 1 000 000 + sorted name index) so a resumed

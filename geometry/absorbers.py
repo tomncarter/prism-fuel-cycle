@@ -30,6 +30,18 @@ bond, ~0.06 cm cladding): a control rod with smaller pins and less B4C, and an
 ultimate shutdown rod with fewer, much larger pins and more B4C.  Both use
 natural boron; b10_atom_frac is the enrichment knob.  Replace with design data
 when available.
+
+Comparison (2026-12-21): Abou-Jaoude & Youinou, "Evaluation of Control Rod Designs for the
+Versatile Test Reactor", INL/CON-18-45489 (2018), https://www.osti.gov/servlets/purl/1478782 (VTR,
+not PRISM).  Designs: 61/37/19/7 B4C pins per assembly, B4C volume fraction 26-39 %, starting
+enrichment 48 % B-10 (Rowlands 1985).  An enrichment search for 8000 pcm bank worth gave
+60.5/51.4/44.7/39.1 % B-10.  They recommend 19 pins at ~44 % for both control and safety rods.  The
+sizing criterion is N-1 (most reactive assembly stuck).  End-of-life worth loss after 1.5e22
+(n,alpha)/cc is -1050 to -1782 pcm; B4C is not depleted here.  The pin centreline temperature at
+115 W/cc is 609-2362 C (7 pins: 401 C margin to melting).  It cites GE's PRISM PSID (GEFR-00793,
+1986, Vol. VI App. G) for a 61-pin absorber; that document is not in sources/.  The campaign's
+control_37 at 90 % B-10 (2026-12-21) has 38 % B4C of the duct interior, the high end of that
+range, and a higher enrichment than their search needed.
 """
 from __future__ import annotations
 

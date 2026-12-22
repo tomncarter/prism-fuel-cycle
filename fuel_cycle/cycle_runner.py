@@ -185,6 +185,11 @@ class CycleRunnerConfig:
     # reports its own margins; there is no PRISM value in sources/.  Search model + bias.
     stuck_rod_check: bool = True
     stuck_rod_margin_pcm: float = 1000.0
+    # B4C is not depleted, so the check sees fresh absorbers.  The margin is also reported (not
+    # judged) with this end-of-life worth loss taken off: assumed 1500 pcm, from the INL VTR study
+    # (INL/CON-18-45489: -1050 to -1782 pcm after 1.5e22 (n,alpha)/cc; 19-pin design -1510).  The
+    # whole loss comes off the stuck-rod margin (conservative: the stuck rod's own share is out).
+    stuck_rod_eol_allowance_pcm: float = 1500.0
 
     # Warm-started searches: each search transport writes its final fission source, and the
     # next one on the same core (same assemblies in the same slots: rod searches within a
@@ -577,6 +582,7 @@ class CycleRunner:
             "first_cycle_days": cfg.first_cycle_days,
             "stuck_rod_check": bool(cfg.stuck_rod_check),
             "stuck_rod_margin_pcm": cfg.stuck_rod_margin_pcm,
+            "stuck_rod_eol_allowance_pcm": cfg.stuck_rod_eol_allowance_pcm,
             "first_cycle_timesteps_days": cfg.timesteps_for(0) if cfg.first_cycle_days else None,
             "profile": cfg.profile,
             "search_profile": cfg.search_profile,
@@ -1236,6 +1242,7 @@ class CycleRunner:
             stuck_rod_k=stuck["k_stuck"] if stuck else None,
             stuck_rod_k_unc=stuck["k_stuck_sd"] if stuck else None,
             stuck_rod_margin_pcm=stuck["margin_pcm"] if stuck else None,
+            stuck_rod_margin_eol_pcm=stuck.get("margin_eol_pcm") if stuck else None,
             stuck_rod_slot=stuck["worst_slot"] if stuck else None,
             bank_in_k=stuck["k_all_in"] if stuck else None,
         )
@@ -1512,7 +1519,7 @@ class CycleRunner:
         cycle_dir = Path(self._cycle_dir(cycle))
         out = cycle_dir / "stuck_rod.json"
         if out.exists():
-            return json.loads(out.read_text())
+            return self._with_eol(json.loads(out.read_text()))
         slots = {f"{p.q},{p.r}": (p.q, p.r) for p in self._positions if p.type in bank}
         type_at = {(p.q, p.r): p.type for p in self._positions if p.type in bank}
         groups = symmetry_groups(slots)
@@ -1558,9 +1565,20 @@ class CycleRunner:
             "required_pcm": cfg.stuck_rod_margin_pcm,
             "pass": bool(margin - 2.0 * margin_sd >= cfg.stuck_rod_margin_pcm),
         }
+        doc = self._with_eol(doc)
         out.write_text(json.dumps(doc, indent=1))
         print(f"  T3.6 stuck rod: worst ({worst['slot']}) k = {k:.5f}, shutdown margin {margin:.0f} ± "
-              f"{margin_sd:.0f} pcm (need {cfg.stuck_rod_margin_pcm:.0f}): {'pass' if doc['pass'] else 'FAIL'}")
+              f"{margin_sd:.0f} pcm (need {cfg.stuck_rod_margin_pcm:.0f}): {'pass' if doc['pass'] else 'FAIL'}; "
+              f"with {doc['eol_allowance_pcm']:.0f} pcm end-of-life absorber loss {doc['margin_eol_pcm']:.0f} pcm "
+              f"({'pass' if doc['pass_eol'] else 'short'}, reported only)")
+        return doc
+
+    def _with_eol(self, doc: dict) -> dict:
+        """Add the end-of-life view of a stuck-rod result (stuck_rod_eol_allowance_pcm; reported only)."""
+        a = float(self.cfg.stuck_rod_eol_allowance_pcm)
+        doc["eol_allowance_pcm"] = a
+        doc["margin_eol_pcm"] = doc["margin_pcm"] - a
+        doc["pass_eol"] = bool(doc["margin_eol_pcm"] - 2.0 * doc["margin_sd_pcm"] >= doc["required_pcm"])
         return doc
 
     def _search_bias(self, state: CycleState) -> float:
@@ -1812,6 +1830,10 @@ if __name__ == "__main__":
     ap.add_argument("--stuck-rod-margin-pcm", type=float,
                     help="T3.6 shutdown margin with the highest-worth bank rod stuck out (default: the "
                          "loadout's fuel_cycle.stuck_rod_margin_pcm, else 1000)")
+    ap.add_argument("--stuck-rod-eol-allowance-pcm", type=float,
+                    help="end-of-life absorber worth loss taken off the stuck-rod margin in a second, "
+                         "reported-only figure (default: the loadout's fuel_cycle.stuck_rod_eol_allowance_pcm, "
+                         "else 1500, from INL/CON-18-45489)")
     ap.add_argument("--no-stuck-rod", action="store_true",
                     help="skip the BOC stuck-rod check (T3.6; ~4 search transports per cycle)")
     ap.add_argument("--max-step-days", type=float, default=60.0,
@@ -1889,6 +1911,7 @@ if __name__ == "__main__":
         rod_k_target=pick(opts.rod_k_target, "rod_k_target", 1.0),
         stuck_rod_check=not opts.no_stuck_rod and mission.get("stuck_rod_check", True),
         stuck_rod_margin_pcm=pick(opts.stuck_rod_margin_pcm, "stuck_rod_margin_pcm", 1000.0),
+        stuck_rod_eol_allowance_pcm=pick(opts.stuck_rod_eol_allowance_pcm, "stuck_rod_eol_allowance_pcm", 1500.0),
         reaction_rate_mode=rr_mode,
         flux_groups=flux_groups,
         flux_direct_nuclides=tuple(direct_nucs),

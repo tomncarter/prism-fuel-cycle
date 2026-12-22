@@ -168,6 +168,10 @@ def analyse(res: dict) -> dict:
         # leaves the required shutdown margin with that rod stuck (worth taken as fixed)
         w_sr = (rho(res["k_bank_out_search"][0]) - rho(sr["k_stuck"])) * 1e5
         sr_max = k_of_rho((w_sr - sr["required_pcm"]) / 1e5)
+        eol = float(sr.get("eol_allowance_pcm", 1500.0))   # end-of-life absorber loss (reported only)
+        sr_max_eol = k_of_rho((w_sr - eol - sr["required_pcm"]) / 1e5)
+        a.update(stuck_rod_eol_allowance_pcm=eol, stuck_rod_margin_eol_pcm=sr["margin_pcm"] - eol,
+                 k_stuck_rod_max_eol=sr_max_eol)
         a.update(stuck_rod_k=sr["k_stuck"], stuck_rod_margin_pcm=sr["margin_pcm"],
                  stuck_rod_margin_sd_pcm=sr["margin_sd_pcm"], stuck_rod_required_pcm=sr["required_pcm"],
                  stuck_rod_pass=sr["pass"], stuck_rod_slot=sr["worst_slot"],
@@ -183,6 +187,7 @@ def analyse(res: dict) -> dict:
                          k_boc_needed=k_need,
                          bank_can_hold=None if hold is None else bool(k_need <= hold),
                          stuck_rod_ok=None if sr_max is None else bool(k_need <= sr_max),
+                         stuck_rod_ok_eol=None if sr_max is None else bool(k_need <= a["k_stuck_rod_max_eol"]),
                          within_k_max=bool(k_need <= res["k_max"])))
     a["by_length"] = rows
     return a
@@ -200,6 +205,9 @@ def _print(res: dict) -> None:
               f"{a['stuck_rod_margin_pcm']:.0f} ± {a['stuck_rod_margin_sd_pcm']:.0f} pcm (need "
               f"{a['stuck_rod_required_pcm']:.0f}): {'pass' if a['stuck_rod_pass'] else 'FAIL'}; keeps the margin "
               f"up to a bank-out BOC k of {a['k_stuck_rod_max']:.4f}")
+        if "k_stuck_rod_max_eol" in a:
+            print(f"  end of absorber life (-{a['stuck_rod_eol_allowance_pcm']:.0f} pcm, reported only): margin "
+                  f"{a['stuck_rod_margin_eol_pcm']:.0f} pcm, up to a bank-out BOC k of {a['k_stuck_rod_max_eol']:.4f}")
     m = a.get("max_days_at_limit")
     print(f"  longest cycle ending at k >= {a['k_limit']:.4f}: "
           + (a.get("max_days_note", "") if m is None else f"{m:.0f} d"))
@@ -228,6 +236,8 @@ def summarize(root: Path = RUNS) -> None:
                              k_hold_max=a.get("k_hold_max"), max_days_at_limit=a.get("max_days_at_limit"),
                              stuck_rod_margin_pcm=a.get("stuck_rod_margin_pcm"),
                              k_stuck_rod_max=a.get("k_stuck_rod_max"),
+                             stuck_rod_margin_eol_pcm=a.get("stuck_rod_margin_eol_pcm"),
+                             k_stuck_rod_max_eol=a.get("k_stuck_rod_max_eol"),
                              **row))
     if not rows:
         print("no finished checks under", root)

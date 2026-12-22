@@ -71,3 +71,26 @@ def test_stuck_rod_limit():
     assert rows[200.0]["stuck_rod_ok"] is True                    # needs ~1.022 < ~1.031
     assert rows[400.0]["stuck_rod_ok"] is False                   # needs ~1.044
     assert "stuck_rod_ok" in rows[200.0] and analyse(_res([1.03] * 5))["by_length"][0]["stuck_rod_ok"] is None
+
+
+def test_stuck_rod_eol_allowance_lowers_the_limit():
+    """End-of-life absorber loss (reported only): the same stuck bank minus the allowance."""
+    r = _res([1.03, 1.02, 1.01, 1.00, 0.99], worth=5000.0)
+    k_stuck = k_of_rho(rho(1.03) - 0.04)
+    r["stuck_rod"] = {"k_stuck": k_stuck, "margin_pcm": -rho(k_stuck) * 1e5, "margin_sd_pcm": 30.0,
+                      "required_pcm": 1000.0, "pass": True, "worst_slot": "-3,0", "eol_allowance_pcm": 1500.0}
+    a = analyse(r)
+    assert rho(a["k_stuck_rod_max_eol"]) == pytest.approx(0.015)  # 4000 - 1500 - 1000 pcm
+    assert a["stuck_rod_margin_eol_pcm"] == pytest.approx(a["stuck_rod_margin_pcm"] - 1500.0)
+    rows = {x["days"]: x for x in a["by_length"]}
+    assert rows[200.0]["stuck_rod_ok"] is True and rows[200.0]["stuck_rod_ok_eol"] is False
+
+
+def test_runner_adds_eol_view():
+    from types import SimpleNamespace
+    from fuel_cycle.cycle_runner import CycleRunner
+    me = SimpleNamespace(cfg=SimpleNamespace(stuck_rod_eol_allowance_pcm=1500.0))
+    doc = CycleRunner._with_eol(me, {"margin_pcm": 3000.0, "margin_sd_pcm": 20.0, "required_pcm": 1000.0})
+    assert doc["margin_eol_pcm"] == 1500.0 and doc["pass_eol"] is True
+    doc = CycleRunner._with_eol(me, {"margin_pcm": 2400.0, "margin_sd_pcm": 20.0, "required_pcm": 1000.0})
+    assert doc["pass_eol"] is False

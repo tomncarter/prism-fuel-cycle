@@ -77,6 +77,7 @@ class CycleRecord:
     stuck_rod_k: Optional[float] = None
     stuck_rod_k_unc: Optional[float] = None
     stuck_rod_margin_pcm: Optional[float] = None
+    stuck_rod_margin_eol_pcm: Optional[float] = None   # minus the end-of-life absorber allowance (reported only)
     stuck_rod_slot: Optional[str] = None
     bank_in_k: Optional[float] = None
 

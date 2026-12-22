@@ -223,6 +223,11 @@
             "control"
         ],
         "rod_k_target": 1.0,
-        "shuffle": "low_leakage"
+        "shuffle": "low_leakage",
+        "search_backend": "gpu",
+        "depletion_backend": "gpu",
+        "reaction_rate_mode": "flux",
+        "gpu_trim_eps": 0.0001,
+        "gpu_strict": true
     }
 }

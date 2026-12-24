@@ -7,8 +7,12 @@
 **T1.1 — BOC k-eff within design band**
 For each core configuration, beginning-of-cycle (BOEC) k-eff must fall within ±200 pcm of the target value (nominally k-eff ≈ 1.005 after control rod withdrawal allowance). Applies to startup U-Zr core, EG23 U-Pu-Zr equilibrium, and EG24 U-TRU-Zr equilibrium.
 
-**T1.2 — EOC k-eff ≥ 1.0**
-End-of-cycle (EOEC) k-eff must remain ≥ 1.0 (with statistical uncertainty band) to confirm the 12-month cycle length is achievable without excess burnup swing. Applies to all four core configurations.
+**T1.2 — Cycle length achievable with control margin** (rewritten 2026-12-23; was "EOC k-eff ≥ 1.0")
+Every cycle, startup and transition cycles included, must reach its design length (each mission's own; cycle 0 is judged at its shortened length):
+- **(a) Critical on the bank:** at the start of every depletion step, k-eff with the control bank at its searched position is within ±200 pcm of the rod target (1.000).
+- **(b) Bank to spare:** end-of-cycle k-eff with the control bank fully withdrawn, minus 2σ, is ≥ 1.002 (200 pcm margin, as in `fuel_cycle.loading_check`).
+
+Runs without a rod programme are judged on (b) only. The recorded EOEC k-eff is not used directly when the bank is still inserted: the bank is held through each depletion step, so k-eff sags below 1 before the next adjustment. Applies to all core configurations.
 
 **T1.3 — Cycle length reproducibility**
 At equilibrium, the BOEC→EOEC reactivity swing must be stable (< 50 pcm variation) across three consecutive cycles, confirming true equilibrium has been reached.

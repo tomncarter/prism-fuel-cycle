@@ -645,9 +645,7 @@
       "stacking": {
        "mode": "none"
       }
-     },
-     "max": 1,
-     "min": 0
+     }
     },
     "overrides": []
    },
@@ -737,15 +735,6 @@
       "uid": "prom"
      },
      "refId": "A"
-    },
-    {
-     "expr": "node_memory_MemTotal_bytes",
-     "legendFormat": "{{host}} total",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prom"
-     },
-     "refId": "B"
     }
    ],
    "fieldConfig": {
@@ -771,7 +760,8 @@
      "mode": "multi",
      "sort": "desc"
     }
-   }
+   },
+   "description": "RAM: compute2 125 GB, compute1 251 GB"
   },
   {
    "type": "row",

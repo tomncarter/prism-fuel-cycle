@@ -7,8 +7,43 @@ loki.write "loki" {
 }
 
 // OpenMC batch lines and IDWarning noise carry nothing the metrics don't already have.
+// Known-harmless warnings are counted (prism_log_suppressed_total{warning,nuclide}, scraped from Alloy
+// :12345) and dropped: CRAM's ~1e-21 atom/b-cm negative densities (Bi209/Po209/Po210/Pb206, printed by
+// openmc.deplete below -1e-21; most negative seen -1.1e-20) and ENDF URR probability-table warnings.
 loki.process "clean" {
   stage.drop { expression = "^\\s+\\d+/\\d+\\s+[\\d.]+" }
+  stage.match {
+    selector = "{source=~\".+\"} |~ \"in material ?\\\\S+ is negative \\\\(density\""
+    stage.regex { expression = "nuclide (?P<nuclide>\\S+) in material" }
+    stage.static_labels { values = { warning = "negative_density" } }
+    stage.labels { values = { nuclide = "" } }
+    stage.metrics {
+      metric.counter {
+        name        = "suppressed_total"
+        prefix      = "prism_log_"
+        description = "Known-harmless log lines dropped before Loki"
+        match_all   = true
+        action      = "inc"
+      }
+    }
+  }
+  stage.match {
+    selector = "{source=~\".+\"} |~ \"Negative value\\\\(s\\\\) found on probability table\""
+    stage.regex { expression = "probability table for nuclide (?P<nuclide>\\S+)" }
+    stage.static_labels { values = { warning = "urr_probability_table" } }
+    stage.labels { values = { nuclide = "" } }
+    stage.metrics {
+      metric.counter {
+        name        = "suppressed_total"
+        prefix      = "prism_log_"
+        description = "Known-harmless log lines dropped before Loki"
+        match_all   = true
+        action      = "inc"
+      }
+    }
+  }
+  stage.drop { expression = "is negative \\(density = " }
+  stage.drop { expression = "Negative value\\(s\\) found on probability table" }
   stage.drop { expression = "IDWarning" }
   stage.drop { expression = "^\\s*$" }
   forward_to = [loki.write.loki.receiver]

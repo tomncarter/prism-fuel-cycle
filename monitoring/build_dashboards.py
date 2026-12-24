@@ -124,12 +124,11 @@ def overview() -> Board:
     b.stat("GPU energy (range)", "sum(increase(prism_gpu_energy_joules_total[$__range])) / 3.6e6", unit="kwatth",
            w=4, h=3, color="red", graph=False, decimals=1)
     b.row("Hosts")
-    b.ts("GPU busy", ("prism_gpu_busy_ratio", "{{host}} {{card}}"), unit="percentunit", w=8,
-         defaults={"max": 1, "min": 0})
+    b.ts("GPU busy", ("prism_gpu_busy_ratio", "{{host}} {{card}}"), unit="percentunit", w=8)
     b.ts("CPU busy", ('1 - avg by (host) (rate(node_cpu_seconds_total{mode="idle"}[1m]))', "{{host}}"),
          unit="percentunit", w=8, defaults={"max": 1, "min": 0})
     b.ts("Memory used", ("node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes", "{{host}}"),
-         ("node_memory_MemTotal_bytes", "{{host}} total"), unit="bytes", w=8)
+         unit="bytes", w=8, description="RAM: compute2 125 GB, compute1 251 GB")
     b.row("Campaign")
     b.panel("table", "Runs", [
         {"expr": "prism_run_cycle", "format": "table", "instant": True},
@@ -158,20 +157,19 @@ def gpus() -> Board:
     b = Board("prism-gpus", "PRISM GPUs (Arc Pro B60)")
     b.var("card", 'label_values(prism_gpu_busy_ratio, card)')
     sel = '{card=~"$card"}'
-    b.ts("Busy", (f"prism_gpu_busy_ratio{sel}", "{{host}} {{card}}"), unit="percentunit", w=12,
-         defaults={"max": 1, "min": 0})
+    b.ts("Busy", (f"prism_gpu_busy_ratio{sel}", "{{host}} {{card}}"), unit="percentunit", w=12)
     b.ts("Particles / s per card (OpenMC, last solve)",
          (f'prism_gpu_openmc_rate_particles_per_second{{phase="active",card=~"$card"}}', "{{host}} {{card}}"),
          unit="short", w=12)
-    b.ts("Power", (f"prism_gpu_power_watts{sel}", "{{host}} {{card}}"),
-         (f"prism_gpu_power_cap_watts{sel}", "{{host}} {{card}} cap"), unit="watt", w=12)
+    b.ts("Power", (f"prism_gpu_power_watts{sel}", "{{host}} {{card}}"), unit="watt", w=12,
+         description="Power limit: prism_gpu_power_cap_watts")
     b.ts("Temperature", (f"prism_gpu_temperature_celsius{sel}", "{{host}} {{card}} {{sensor}}"), unit="celsius", w=12)
     b.ts("GT clock", (f"prism_gpu_frequency_mhz{sel}", "{{host}} {{card}}"), unit="MHz", w=8)
     b.ts("Fan", (f"prism_gpu_fan_rpm{sel}", "{{host}} {{card}}"), unit="rotrpm", w=8)
     b.ts("Throttle reasons", (f"prism_gpu_throttle_reason{sel}", "{{host}} {{card}} {{reason}}"), w=8,
          defaults={"custom": {"drawStyle": "points", "pointSize": 4}})
-    b.ts("VRAM used", (f"prism_gpu_vram_used_bytes{sel}", "{{host}} {{card}}"),
-         (f"prism_gpu_vram_total_bytes{sel}", "{{host}} {{card}} size"), unit="bytes", w=12)
+    b.ts("VRAM used", (f"prism_gpu_vram_used_bytes{sel}", "{{host}} {{card}}"), unit="bytes", w=12,
+         description="Each B60 has 24 GiB (prism_gpu_vram_total_bytes)")
     b.ts("VRAM per container", (f"prism_gpu_process_vram_bytes{sel}", "{{card}} {{container}}"), unit="bytes",
          w=12, stack=True)
     b.ts("Energy per hour", (f"increase(prism_gpu_energy_joules_total{sel}[1h]) / 3.6e6", "{{host}} {{card}}"),
@@ -190,7 +188,8 @@ def hosts() -> Board:
                               "{{host}} {{mode}}"), unit="percentunit", w=12, stack=True)
     b.ts("Load (1 min)", (f"node_load1{{{h}}}", "{{host}}"), w=12)
     b.ts("NUMA node memory used", (f"node_memory_numa_MemUsed{{{h}}}", "{{host}} node {{node}}"),
-         (f"node_memory_numa_MemTotal{{{h}}}", "{{host}} node {{node}} total"), unit="bytes", w=12)
+         unit="bytes", w=12, legend="table",
+         description="Per node: compute2 ~63 GB, compute1 ~126 GB (node_memory_numa_MemTotal)")
     b.ts("Memory", (f"node_memory_MemTotal_bytes{{{h}}} - node_memory_MemAvailable_bytes{{{h}}}", "{{host}} used"),
          (f"node_memory_Cached_bytes{{{h}}}", "{{host}} page cache"), unit="bytes", w=12)
     b.ts("CPU temperature", (f'max by (host, chip) (node_hwmon_temp_celsius{{{h}}})', "{{host}} {{chip}}"),
@@ -218,8 +217,7 @@ def containers() -> Board:
     b.ts("CPU (cores)", (f"rate(prism_container_cpu_seconds_total{{{n}}}[1m])", "{{host}} {{name}}"), w=12,
          legend="table")
     b.ts("Job memory by host", ('sum by (host) (prism_container_memory_bytes{name=~"jobq-.*|gpuq-.*"})',
-                                "{{host}}"), ('sum by (host) (node_memory_MemTotal_bytes)', "{{host}} RAM"),
-         unit="bytes", w=12)
+                                "{{host}}"), unit="bytes", w=12)
     b.ts("Disk writes", (f"rate(prism_container_written_bytes_total{{{n}}}[1m])", "{{host}} {{name}}"), unit="Bps",
          w=12)
     b.panel("bargauge", "Peak memory per job (cgroup high-water mark)",
@@ -227,7 +225,7 @@ def containers() -> Board:
               "legendFormat": "{{host}} {{name}}", "instant": True}], w=24, h=8, unit="bytes",
             options={"orientation": "horizontal", "displayMode": "gradient", "showUnfilled": True,
                      "reduceOptions": {"calcs": ["lastNotNull"]}},
-            defaults={"min": 0, "max": 128 * 2**30})
+            defaults={"min": 0})
     return b
 
 
@@ -268,6 +266,11 @@ def logs() -> Board:
     b.ts("Log lines per minute", ('sum by (log) (count_over_time({source="repo", log=~"$log"} [1m]))', "{{log}}"),
          w=24, h=6, ds=LOKI, stack=True)
     b.panels[-1]["targets"][0]["datasource"] = LOKI
+    b.ts("Suppressed known-harmless warnings (per 5 min)",
+         ('sum by (warning, nuclide) (increase(prism_log_suppressed_total[5m]))', "{{warning}} {{nuclide}}"),
+         w=24, h=6, stack=True,
+         description="Dropped before Loki by Alloy: CRAM negative densities (~1e-21 atom/b-cm) and ENDF URR "
+                     "probability-table warnings. A jump in magnitude would show up as a rate change here.")
     b.logs("Run and service logs (logs/*.log)", '{source="repo", log=~"$log"} |= "$search"', h=16)
     b.logs("Errors, warnings and strict-GPU events",
            '{source=~"repo|home|journal"} |~ "(?i)(traceback|error|GPUStrictError|fallback|failed|WARNING)" '

@@ -158,15 +158,6 @@
       "uid": "prom"
      },
      "refId": "A"
-    },
-    {
-     "expr": "node_memory_numa_MemTotal{host=~\"$host\"}",
-     "legendFormat": "{{host}} node {{node}} total",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prom"
-     },
-     "refId": "B"
     }
    ],
    "fieldConfig": {
@@ -185,14 +176,15 @@
    },
    "options": {
     "legend": {
-     "displayMode": "list",
+     "displayMode": "table",
      "placement": "bottom"
     },
     "tooltip": {
      "mode": "multi",
      "sort": "desc"
     }
-   }
+   },
+   "description": "Per node: compute2 ~63 GB, compute1 ~126 GB (node_memory_numa_MemTotal)"
   },
   {
    "type": "timeseries",

@@ -95,6 +95,17 @@ once-through 1.055, HALEU→EG24 1.06 (k_max +0.01); the other missions stay at 
 cycle matches `depletion_results.h5` (before 2026-12-08, resuming a cycle that wasn't a process's first
 failed with `KeyError` in `transfer_volumes`, e.g. jobq #11).
 
+Bank-out EOC k (T1.2, rewritten 2026-12-23; `fuel_cycle/eoc_margin.py`): T1.2 now judges **every** cycle on
+(a) each depletion step's BOS k within ±200 pcm of the rod target and (b) EOC k with the bank out − 2σ ≥ 1.002
+(`eoc_margin_pcm`, `--eoc-margin-pcm`, `--no-eoc-margin`). EOEC k itself sags below 1 because the bank is held through
+the last step, so (b) = EOEC k (pin model) + the difference of two search-model transports (bank out vs at its last
+position; `eoc_margin_gpu_profile` `gpu_burnup`); a bank already out needs none. The runner writes
+`cycle_NNN/eoc_margin.json` at each EOC and never stops on it; the dashboard shows pending until it exists. Older cycles
+(the backfill only adds that file; it works in `runs/eoc_margin_backfill`, so it is safe beside a live run):
+```bash
+python3 jobq.py add --name eoc_margin_backfill -- python -m fuel_cycle.eoc_margin backfill runs/<run> [...] [--dry-run]
+```
+
 Startup-core loading check (`fuel_cycle/loading_check.py`, 2026-12-17): for a loadout's cycle-0 core, the control
 bank's worth (search model, fully in vs out) and a bank-out cycle-0 depletion; reports the swing, EOC k per cycle
 length, the longest cycle ending at k ≥ 1 + margin (200 pcm), the bank-out BOC k a full cycle needs and whether
@@ -245,7 +256,8 @@ Monitoring (2026-12-22; `monitoring/`, `deploy/prism-monitoring.service`, a user
 `~/.config/prism-monitoring/env` picks the role): compute2 runs Prometheus :9090 (400 d), Loki :3100 (90 d) and
 Grafana :3000 (anonymous read-only, admin password in the env file; the status dashboard header links to it); every
 host runs node_exporter :9100, Alloy (logs → Loki: compute2 ships the repo's `logs/*.log` and its journal, compute1
-its `~/gpuq.log`/`~/jobq.log` and journal; OpenMC batch lines and IDWarnings dropped) and
+its `~/gpuq.log`/`~/jobq.log` and journal; OpenMC batch lines and IDWarnings dropped; CRAM negative-density
+(~1e-21) and URR probability-table warnings counted as `prism_log_suppressed_total{warning,nuclide}` and dropped) and
 `monitoring/prism_exporter.py` :9101 (stdlib, in the `prism-openmc` image as root with host PID/cgroup namespaces):
 B60 sysfs/fdinfo metrics (the dashboard's readers), per-container memory/peak/CPU/IO from cgroup v2 (cAdvisor 0.52
 can't read Docker 29's image store), and `prism_histories_total{host,backend,kind}` counted from the batch lines of

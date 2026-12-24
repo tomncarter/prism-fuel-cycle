@@ -158,15 +158,6 @@
       "uid": "prom"
      },
      "refId": "A"
-    },
-    {
-     "expr": "sum by (host) (node_memory_MemTotal_bytes)",
-     "legendFormat": "{{host}} RAM",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prom"
-     },
-     "refId": "B"
     }
    ],
    "fieldConfig": {
@@ -273,8 +264,7 @@
    "fieldConfig": {
     "defaults": {
      "unit": "bytes",
-     "min": 0,
-     "max": 137438953472
+     "min": 0
     },
     "overrides": []
    },

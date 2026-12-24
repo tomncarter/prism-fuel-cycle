@@ -37,6 +37,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 from datetime import datetime
 from pathlib import Path
 
+from fuel_cycle.eoc_margin import judge_run   # stdlib-only at import
+
 ROOT = Path(__file__).resolve().parent
 MEM_PEAK_GBS = None   # per-socket peak for the bandwidth bar; set with --mem-peak-gbs
 RUNS = ROOT / "runs"
@@ -525,13 +527,7 @@ def tests(run: dict, targets: dict) -> list[tuple[str, str, str]]:
         out.append(("T1.1", "pass" if abs(d) <= 200 else "fail",
                     f"BOEC k {k:.5f}, {d:+.0f} pcm from target {run['k_target']}"))
 
-    if not rec:
-        out.append(("T1.2", "pending", "no cycle yet"))
-    else:
-        worst = min(last3, key=lambda r: r["eoec_keff"])
-        ok = worst["eoec_keff"] + 2 * worst["eoec_keff_unc"] >= 1.0
-        out.append(("T1.2", "pass" if ok else "fail",
-                    f"lowest EOEC k (last 3) {worst['eoec_keff']:.5f} ± {worst['eoec_keff_unc']:.5f}"))
+    out.append(("T1.2", *judge_run(run["path"], rec, run["cfg"])))   # every cycle
 
     crs = [r["conversion_ratio"] for r in last3 if r.get("conversion_ratio") is not None]
     if targets.get("cr") is None:
@@ -1309,7 +1305,7 @@ def build_html(refresh: int | None = None, msg: str = "", ok: bool = True) -> st
             out.append(run_block(r, {}, open_=r["status"] == "running"))
         out.extend(job_block(j) for j in other_jobs)
         out.append("</div>")
-    out.append("<p class='sub'>Tests: T1.1 BOEC k within ±200 pcm of the reload target · T1.2 EOEC k ≥ 1 (2σ, last 3) · "
+    out.append("<p class='sub'>Tests: T1.1 BOEC k within ±200 pcm of the reload target · T1.2 every cycle reaches its length: (a) k within ±200 pcm of the rod target at each step, (b) bank-out EOC k ≥ 1.002 (2σ) · "
                "T1.4 CR within ±5% of Triplett (mean of last 3) · T2.1 avg discharge burnup ±5 MWd/kg · "
                "T2.2 peak ≤ 1.05× Triplett · T5.1 BOEC σ ≤ 15 pcm · T7.1 equilibrium (3 cycles) · "
                "T3.6 stuck-rod shutdown margin ≥ 1000 pcm (2σ, every cycle: bank in, worst rod out) · "

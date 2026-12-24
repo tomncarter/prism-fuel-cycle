@@ -71,9 +71,7 @@
       "stacking": {
        "mode": "none"
       }
-     },
-     "max": 1,
-     "min": 0
+     }
     },
     "overrides": []
    },
@@ -161,15 +159,6 @@
       "uid": "prom"
      },
      "refId": "A"
-    },
-    {
-     "expr": "prism_gpu_power_cap_watts{card=~\"$card\"}",
-     "legendFormat": "{{host}} {{card}} cap",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prom"
-     },
-     "refId": "B"
     }
    ],
    "fieldConfig": {
@@ -195,7 +184,8 @@
      "mode": "multi",
      "sort": "desc"
     }
-   }
+   },
+   "description": "Power limit: prism_gpu_power_cap_watts"
   },
   {
    "type": "timeseries",
@@ -415,15 +405,6 @@
       "uid": "prom"
      },
      "refId": "A"
-    },
-    {
-     "expr": "prism_gpu_vram_total_bytes{card=~\"$card\"}",
-     "legendFormat": "{{host}} {{card}} size",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "prom"
-     },
-     "refId": "B"
     }
    ],
    "fieldConfig": {
@@ -449,7 +430,8 @@
      "mode": "multi",
      "sort": "desc"
     }
-   }
+   },
+   "description": "Each B60 has 24 GiB (prism_gpu_vram_total_bytes)"
   },
   {
    "type": "timeseries",

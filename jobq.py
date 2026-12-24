@@ -172,6 +172,8 @@ def gpu_job(argv: list[str]) -> bool:
     mod = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-m"), "")
     if mod in ("fuel_cycle.loading_check",):
         return (opt("--backend") or "gpu") == "gpu"
+    if mod == "fuel_cycle.eoc_margin":   # backfills campaign runs, whose searches are on the GPUs
+        return True
     if mod in ("fuel_cycle.rod_worth", "fuel_cycle.loading_search"):
         return opt("--backend") == "gpu"
     if mod != "fuel_cycle.cycle_runner":

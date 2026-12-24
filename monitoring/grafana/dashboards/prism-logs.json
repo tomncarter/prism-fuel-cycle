@@ -105,6 +105,56 @@
    }
   },
   {
+   "type": "timeseries",
+   "title": "Suppressed known-harmless warnings (per 5 min)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 6,
+    "w": 24,
+    "h": 6
+   },
+   "id": 2,
+   "targets": [
+    {
+     "expr": "sum by (warning, nuclide) (increase(prism_log_suppressed_total[5m]))",
+     "legendFormat": "{{warning}} {{nuclide}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 25,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "normal"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "description": "Dropped before Loki by Alloy: CRAM negative densities (~1e-21 atom/b-cm) and ENDF URR probability-table warnings. A jump in magnitude would show up as a rate change here."
+  },
+  {
    "type": "logs",
    "title": "Run and service logs (logs/*.log)",
    "datasource": {
@@ -113,11 +163,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 6,
+    "y": 12,
     "w": 24,
     "h": 16
    },
-   "id": 2,
+   "id": 3,
    "targets": [
     {
      "expr": "{source=\"repo\", log=~\"$log\"} |= \"$search\"",
@@ -149,11 +199,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 22,
+    "y": 28,
     "w": 24,
     "h": 10
    },
-   "id": 3,
+   "id": 4,
    "targets": [
     {
      "expr": "{source=~\"repo|home|journal\"} |~ \"(?i)(traceback|error|GPUStrictError|fallback|failed|WARNING)\" !~ \"IDWarning|is negative\"",
@@ -185,11 +235,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 32,
+    "y": 38,
     "w": 12,
     "h": 12
    },
-   "id": 4,
+   "id": 5,
    "targets": [
     {
      "expr": "{host=\"compute1\", source=\"home\"} |= \"$search\"",
@@ -221,11 +271,11 @@
    },
    "gridPos": {
     "x": 12,
-    "y": 32,
+    "y": 38,
     "w": 12,
     "h": 12
    },
-   "id": 5,
+   "id": 6,
    "targets": [
     {
      "expr": "{source=\"journal\", user_unit=~\".+\"} |= \"$search\"",

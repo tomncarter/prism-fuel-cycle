@@ -183,6 +183,11 @@ class CycleRunnerConfig:
     # insertion).  Passes if the shutdown margin -rho(k) - 2 sigma >= stuck_rod_margin_pcm.
     # 1000 pcm (1 %) is an assumed criterion: commercial safety reports use ~1 %, ANL's ABTR
     # reports its own margins; there is no PRISM value in sources/.  Search model + bias.
+    # T1.2(b): bank-out k at each EOC (fuel_cycle/eoc_margin.py), reported, never halts the run.
+    # gpu_burnup statistics (~30 pcm per transport): the margin judged is only 200 pcm
+    eoc_margin_check: bool = True
+    eoc_margin_pcm: float = 200.0
+    eoc_margin_gpu_profile: str = "gpu_burnup"
     stuck_rod_check: bool = True
     stuck_rod_margin_pcm: float = 1000.0
     # B4C is not depleted, so the check sees fresh absorbers.  The margin is also reported (not
@@ -580,6 +585,8 @@ class CycleRunner:
             "cycle_length_days": cfg.cycle_length_days,
             "timesteps_days": cfg.timesteps,
             "first_cycle_days": cfg.first_cycle_days,
+            "eoc_margin_check": bool(cfg.eoc_margin_check),
+            "eoc_margin_pcm": cfg.eoc_margin_pcm,
             "stuck_rod_check": bool(cfg.stuck_rod_check),
             "stuck_rod_margin_pcm": cfg.stuck_rod_margin_pcm,
             "stuck_rod_eol_allowance_pcm": cfg.stuck_rod_eol_allowance_pcm,
@@ -1165,6 +1172,12 @@ class CycleRunner:
         cr = _compute_cr(cycle_dir, self.cfg.timesteps_for(cycle))
         self._update_burn(state, boc_mats, eoc_mats)
 
+        # ---- Bank-out k at EOC (T1.2b), before the core is unloaded ------------
+        if rod_log and self.cfg.eoc_margin_check:
+            with self._timed("eoc_margin"):
+                self._eoc_margin_check(cycle, state.in_core, eoc_mats, eoec_k, eoec_u,
+                                       rod_log[-1]["insertion"], Path(cycle_dir))
+
         # ---- Discharge and cooling ------------------------------------------
         slot_before = {mid: (e.position_id, e.fima) for mid, e in state.in_core.items()}
         ready_for_nfrc, newly_discharged = self.batch_mgr.step(state, cycle)
@@ -1573,6 +1586,42 @@ class CycleRunner:
               f"({'pass' if doc['pass_eol'] else 'short'}, reported only)")
         return doc
 
+    def _eoc_margin_check(self, cycle: int, in_core: dict, eoc_mats: dict, eoec_k: float,
+                          eoec_unc: float, insertion: float, cycle_dir: Path) -> dict:
+        """
+        T1.2(b): end-of-cycle k with the bank out = the depletion model's EOEC k (bank at
+        `insertion`) + the bank's remaining worth, from two search-model transports of the EOC
+        core (fuel_cycle/eoc_margin.py); none when the bank is already out.  Never stops the
+        run on its result.  Writes <cycle_dir>/eoc_margin.json (reused on resume).
+        """
+        from fuel_cycle.eoc_margin import FILE, make_doc, write_doc
+        cfg = self.cfg
+        out = cycle_dir / FILE
+        if out.exists():
+            return json.loads(out.read_text())
+        k_at = k_out = None
+        if insertion > 0.0:
+            mats = self._regroup(eoc_mats, in_core)
+            if self._smeared_search:
+                mats = Smearer(self._base_mats_dict).smear(
+                    mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
+            work = self.run_dir / "eoc_margin_work"
+            profile, kind = cfg.gpu_search_profile, self._search_kind
+            cfg.gpu_search_profile, self._search_kind = cfg.eoc_margin_gpu_profile, "eoc_margin"
+            try:
+                k_at = self._search_keff(in_core, mats, self._rods(insertion), work / "at")[:2]
+                k_out = self._search_keff(in_core, mats, self._rods(0.0), work / "out")[:2]
+            finally:
+                cfg.gpu_search_profile, self._search_kind = profile, kind
+            shutil.rmtree(work, ignore_errors=True)
+        doc = make_doc(cycle, eoec_k, eoec_unc, insertion, k_out, k_at,
+                       model="smeared" if self._smeared_search else "same")
+        write_doc(cycle_dir, doc)
+        print(f"  T1.2 bank-out EOC k = {doc['k_bank_out']:.5f} ± {doc['k_bank_out_sd']:.5f} "
+              f"(bank at {insertion:.3f}, {doc.get('bank_left_pcm', 0.0):.0f} pcm left; "
+              f"need {1.0 + cfg.eoc_margin_pcm / 1e5:.3f} at 2 sigma)")
+        return doc
+
     def _with_eol(self, doc: dict) -> dict:
         """Add the end-of-life view of a stuck-rod result (stuck_rod_eol_allowance_pcm; reported only)."""
         a = float(self.cfg.stuck_rod_eol_allowance_pcm)
@@ -1836,6 +1885,11 @@ if __name__ == "__main__":
                          "else 1500, from INL/CON-18-45489)")
     ap.add_argument("--no-stuck-rod", action="store_true",
                     help="skip the BOC stuck-rod check (T3.6; ~4 search transports per cycle)")
+    ap.add_argument("--no-eoc-margin", action="store_true",
+                    help="skip the bank-out EOC k (T1.2; up to 2 search transports per cycle)")
+    ap.add_argument("--eoc-margin-pcm", type=float,
+                    help="T1.2: bank-out EOC k must be >= 1 + this at 2 sigma (default: the loadout's "
+                         "fuel_cycle.eoc_margin_pcm, else 200)")
     ap.add_argument("--max-step-days", type=float, default=60.0,
                     help="longest depletion step after the short leading steps (default: 60)")
     ap.add_argument("--pins", action="store_true", default=None,
@@ -1909,6 +1963,8 @@ if __name__ == "__main__":
         rod_program=rod_program,
         rod_bank=tuple(mission.get("rod_bank", ["control"])),
         rod_k_target=pick(opts.rod_k_target, "rod_k_target", 1.0),
+        eoc_margin_check=not opts.no_eoc_margin and mission.get("eoc_margin_check", True),
+        eoc_margin_pcm=pick(opts.eoc_margin_pcm, "eoc_margin_pcm", 200.0),
         stuck_rod_check=not opts.no_stuck_rod and mission.get("stuck_rod_check", True),
         stuck_rod_margin_pcm=pick(opts.stuck_rod_margin_pcm, "stuck_rod_margin_pcm", 1000.0),
         stuck_rod_eol_allowance_pcm=pick(opts.stuck_rod_eol_allowance_pcm, "stuck_rod_eol_allowance_pcm", 1500.0),

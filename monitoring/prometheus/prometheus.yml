@@ -20,3 +20,9 @@ scrape_configs:
       - {targets: ["127.0.0.1:9090"], labels: {host: compute2, service: prometheus}}
       - {targets: ["127.0.0.1:3100"], labels: {host: compute2, service: loki}}
       - {targets: ["127.0.0.1:3000"], labels: {host: compute2, service: grafana}}
+
+  - job_name: alloy   # counts of known-harmless log lines Alloy drops (prism_log_suppressed_total)
+    static_configs:
+      - {targets: ["127.0.0.1:12345"], labels: {host: compute2}}
+    metric_relabel_configs:
+      - {source_labels: [__name__], regex: "prism_log_.*", action: keep}

@@ -17,9 +17,18 @@ Benchmark (bench/nuclide_trim.py, 2026-12-20; pins + 5 axial zones, cycle-2 EOC,
 active): eps 1e-4 keeps 123 of 534 nuclides per material, 2.29x faster, k +16 +- 13 pcm, direct
 actinide rates within ~0.1 %, per-material flux within noise, cross-section read 40 -> 11 s.
 eps 1e-3 (+46 +- 13 pcm) is a real bias; 1e-5 is 2.07x at +11 +- 13 pcm.
+
+Search transports (CycleRunnerConfig.gpu_trim_searches, 2026-12-24): the operator writes what it
+dropped per material to <cycle>/gpu_deplete/trim_dropped.json at each solve, and the search model
+leaves out the same nuclides (trim_materials).  Only nuclides on a material's list go, so fuel the
+operator hasn't seen yet and products that appeared since stay in; so do the structural nuclides
+the smeared mix shares with steel and sodium.
 """
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
 from typing import Iterable, Mapping
 
 import numpy as np
@@ -85,3 +94,52 @@ def keep_sets(dens: Mapping[str, Mapping[str, float]], flux: Mapping[str, np.nda
             n = np.array([dens[m].get(x, 0.0) for x in nuclides])
             out[m] = keep_from_rates(sig[k] * n[:, None], nuclides, dens[m], eps, never)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Search transports: reuse the operator's lists
+# ---------------------------------------------------------------------------
+
+DROPPED_FILE = "trim_dropped.json"
+
+
+def write_dropped(path: Path, dens: Mapping[str, Mapping[str, float]], keep: Mapping[str, set[str]],
+                  names: Mapping[str, str]) -> None:
+    """{material name: nuclides dropped} of one solve; atomic, a search may read it any time."""
+    doc = {names[m]: sorted(set(d) - keep[m]) for m, d in dens.items()}
+    tmp = Path(path).with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc))
+    os.replace(tmp, path)
+
+
+def latest_dropped(run_dir: Path) -> Path | None:
+    """The newest cycle's list (every assembly still in core is on it), None before the first one."""
+    files = sorted(Path(run_dir).glob(f"cycle_*/gpu_deplete/{DROPPED_FILE}"))
+    return files[-1] if files else None
+
+
+def trim_material(mat, drop: set[str], protected: set[str]):
+    """Copy of an openmc.Material without `drop` (except `protected`), the other atom densities
+    unchanged: a mass-density material would renormalise if its nuclides were just removed."""
+    import openmc
+    drop = drop - protected
+    if not drop:
+        return mat
+    dens = mat.get_nuclide_atom_densities()
+    if not drop & set(dens):
+        return mat
+    out = openmc.Material(name=mat.name, temperature=mat.temperature)
+    out.depletable = mat.depletable
+    out.volume = mat.volume
+    for n, v in dens.items():
+        if n not in drop:
+            out.add_nuclide(n, v, "ao")
+    out.set_density("sum")
+    return out
+
+
+def trim_materials(per_asm: Mapping[str, list], dropped: Mapping[str, Iterable[str]],
+                   protected: set[str]) -> dict[str, list]:
+    """{assembly: [zone materials]} with each zone's listed nuclides left out."""
+    return {a: [trim_material(z, set(dropped.get(z.name, ())), protected) for z in zones]
+            for a, zones in per_asm.items()}

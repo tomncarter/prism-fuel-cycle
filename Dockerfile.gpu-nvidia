@@ -45,6 +45,13 @@ RUN git clone ${OPENMC_REPO} /opt/openmc-src \
 
 # Flags follow the fork's llvm presets; -fno-relaxed-template-template-args is needed for its
 # vendored xtensor with clang >= 19 (fork commit 62bb754, later dropped from the presets).
+# neighbor_list_find_cell lacks upstream's reset of the deeper coordinate levels (2026-12-24).  A universe fill never
+# sets coord.lattice, so a neutron that leaves the core through a fuel assembly's pin lattice and re-enters through an
+# assembly with a universe fill at that level (the movable rods) can keep the fuel's lattice there.
+RUN cd /opt/openmc-src \
+    && perl -0pi -e 's/(bool neighbor_list_find_cell\(Particle& p\)\s*\{\n)/$1  \/\/ Reset all the deeper coordinate levels (as upstream).\n  for (int i = p.n_coord_; i < COORD_SIZE; i++) {\n    p.coord_[i].reset();\n  }\n\n/' src/geometry.cpp \
+    && sed -n '/^bool neighbor_list_find_cell/,/^}/p' src/geometry.cpp | grep -q 'coord_\[i\].reset()'
+
 WORKDIR /opt/openmc-src
 RUN cmake -S . -B build \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \

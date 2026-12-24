@@ -2,6 +2,8 @@
 
     ./run_openmc.sh python notebooks/_build.py            # rewrite notebooks/*.ipynb
     ./run_openmc.sh python notebooks/_build.py --execute  # and replay each one (smoke test)
+    ... --only 09                                         # just the notebooks whose name starts so (keeps saved
+                                                          # outputs in the others)
 
 --execute replays the cells in-process: every cell runs, each w.interact callback is called once
 with its widgets' default values, every figure is serialized (to_json) and every displayed
@@ -9,7 +11,7 @@ Styler/DataFrame rendered to HTML.  It does not use nbconvert: nbclient 0.11 wai
 cell timeout whenever an ipywidgets Output (w.interact) carries a large plotly figure (hex maps;
 the kernel itself goes idle at once, so JupyterLab is unaffected), i.e. 20 min per such cell.
 
-Shared code lives in analysis/ (runs, timing, compare, maps, style, pins, breeding); keep notebook cells thin.
+Shared code lives in analysis/ (runs, timing, compare, maps, style, pins, breeding, tracker); keep notebook cells thin.
 """
 from __future__ import annotations
 
@@ -1282,20 +1284,197 @@ fig.show()
 """),
 ]
 
-def main(execute: bool) -> None:
+# --------------------------------------------------------------------------- 09
+NOTEBOOKS["09_assembly_tracker.ipynb"] = [
+("md", """
+# 09 — Assembly tracker
+
+Pick one assembly and follow it from loading to discharge: where it sat, its power and burnup, what
+it bred and burned, how evenly it burned along its height, and how long it must cool before
+reprocessing.
+
+An assembly keeps its name when it moves: `outer_fuel_q+0_r+6_c001` was loaded into slot (0, 6) at
+the start of cycle 1.  Days are irradiation days (outages are not simulated).
+"""),
+("code", SETUP + """
+from analysis import tracker
+from geometry.hexmap import axial_to_xy
+cat = runs.list_runs(kinds=("cycle",))
+cat = cat[~cat["run"].str.startswith("_") & (cat["cycles_done"] > 0)].sort_values(["rods", "pins", "cycles_done"], ascending=False)
+run_w = w.Dropdown(options=list(cat["run"]), description="run", layout=w.Layout(width="95%"))
+display(run_w)
+"""),
+("md", "Re-run from here after changing the run."),
+("code", """
+RUN = run_w.value
+asm = tracker.assemblies(RUN)
+last_c = int(asm["last_cycle"].max())
+print(f"{RUN}: {len(asm)} assemblies loaded over cycles 0–{last_c}")
+
+def find(cycle):
+    d = asm[(asm["cycle_loaded"] <= cycle) & (asm["last_cycle"] >= cycle)].copy()
+    at = {a: tracker._at(c, a) for n, _, c, _ in tracker._cycles(RUN) if n == cycle for a in d["assembly"]}
+    d["q"], d["r"] = [at[a][0] for a in d["assembly"]], [at[a][1] for a in d["assembly"]]
+    d["age"] = cycle - d["cycle_loaded"] + 1
+    maps.hex_map(d.drop(columns="burnup_mwd_kg"), "age", "cycles in core", title=f"cycle {cycle}: hover a slot for the assembly's name").show()
+
+w.interact(find, cycle=w.IntSlider(min=0, max=last_c, value=last_c));
+"""),
+("md", "## Pick the assembly\nFilter by type and loading cycle, highest burnup first.  Re-run from the next cell after choosing."),
+("code", """
+type_w = w.Dropdown(options=[t for t in style.ZONE_COLOR if t in set(asm["assembly_type"])], description="type")
+load_w = w.Dropdown(options=["any"] + sorted(asm["cycle_loaded"].unique().tolist()), description="loaded in")
+stat_w = w.Dropdown(options=["any", "discharged", "in core"], value="discharged" if (asm["status"] == "discharged").any() else "any", description="status")
+asm_w = w.Dropdown(description="assembly", layout=w.Layout(width="60%"))
+
+def refill(*_):
+    d = asm[asm["assembly_type"] == type_w.value]
+    if load_w.value != "any":
+        d = d[d["cycle_loaded"] == load_w.value]
+    if stat_w.value != "any":
+        d = d[d["status"].str.startswith(stat_w.value)]
+    d = d.sort_values("burnup_mwd_kg", ascending=False)
+    asm_w.options = [(f"{a}   ({b:.0f} MWd/kg, {m} moves)", a) for a, b, m in zip(d["assembly"], d["burnup_mwd_kg"], d["moves"])]
+
+for x in (type_w, load_w, stat_w):
+    x.observe(refill, "value")
+refill()
+display(w.HBox([type_w, load_w, stat_w]), asm_w)
+"""),
+("md", "## Its life, cycle by cycle"),
+("code", """
+A = asm_w.value or asm.sort_values("burnup_mwd_kg")["assembly"].iloc[-1]
+me = asm.set_index("assembly").loc[A]
+h = tracker.history(RUN, A)
+life = tracker.by_cycle(RUN, A)
+display(Markdown(f"**{A}** — {me['assembly_type']}, {me['hm_loaded_kg']:.1f} kg HM, loaded in cycle {me['cycle_loaded']}, "
+                 f"{me['cycles']} cycles, {me['burnup_mwd_kg']:.1f} MWd/kg, **{me['status']}**<br>slots: {me['slots']}"))
+display(life.round(2))
+"""),
+("md", "## Where it sat\nColour: burnup of every assembly at the end of its last cycle in the core.  Numbers: the cycles this assembly spent in each slot."),
+("code", """
+def path_map():
+    n, _, c, _ = next(x for x in tracker._cycles(RUN) if x[0] == me["last_cycle"])
+    here = asm[(asm["cycle_loaded"] <= n) & (asm["last_cycle"] >= n)].copy()
+    here["q"], here["r"] = zip(*[tracker._at(c, a) for a in here["assembly"]])
+    fig = maps.hex_map(here, "burnup_mwd_kg", "latest burnup (MWd/kg)", title=f"{A}: path through the core")
+    stops = {}
+    for _, x in life.iterrows():
+        stops.setdefault(x["slot"], []).append(str(x["cycle"]))
+    xy = {s: axial_to_xy(*[int(v) for v in s.strip("()").split(",")], 1.0) for s in stops}
+    order = [xy[s] for s in life["slot"]]
+    fig.add_scatter(x=[p[0] for p in order], y=[p[1] for p in order], mode="lines", showlegend=False, hoverinfo="skip",
+                    line=dict(color=style.CATEGORICAL[1], width=2))
+    fig.add_scatter(x=[xy[s][0] for s in stops], y=[xy[s][1] for s in stops], mode="markers+text", showlegend=False,
+                    marker=dict(size=24, color=style.SURFACE, line=dict(color=style.CATEGORICAL[1], width=2)),
+                    text=[",".join(v) for v in stops.values()], textfont=dict(color=style.INK, size=11),
+                    hovertext=[f"slot {s}, cycle {', '.join(v)}" for s, v in stops.items()], hoverinfo="text")
+    fig.show()
+
+path_map()
+"""),
+("md", "## Power and burnup"),
+("code", """
+def cycle_lines(fig, **kw):
+    for d in h.groupby("cycle")["day"].min().iloc[1:]:
+        fig.add_vline(d, line=dict(color=style.MUTED, dash="dot", width=1), **kw)
+
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
+                    subplot_titles=("power (MW, average over each step)", "burnup (MWd/kg HM)"))
+p = h.assign(power_mw=h["power_mw"].ffill(), type_mean_mw=h["type_mean_mw"].ffill())
+for col, name, colour in (("power_mw", "this assembly", style.CATEGORICAL[0]), ("type_mean_mw", f"mean {me['assembly_type']}", style.MUTED)):
+    fig.add_scatter(x=p["day"], y=p[col], mode="lines", name=name, line=dict(color=colour, shape="hv"), row=1, col=1,
+                    customdata=p[["cycle", "q", "r"]], hovertemplate="day %{x:.0f}, cycle %{customdata[0]}, slot (%{customdata[1]}, %{customdata[2]})<br>%{y:.2f} MW")
+fig.add_scatter(x=h["day"], y=h["burnup_mwd_kg"], mode="lines+markers", showlegend=False, line=dict(color=style.CATEGORICAL[0]), row=2, col=1,
+                customdata=h[["cycle", "fima_pct"]], hovertemplate="day %{x:.0f}, cycle %{customdata[0]}<br>%{y:.1f} MWd/kg, %{customdata[1]:.2f} % FIMA<extra></extra>")
+cycle_lines(fig)
+fig.update_yaxes(rangemode="tozero")
+fig.update_xaxes(title_text="irradiation day of the run (dotted = refuelling)", row=2, col=1)
+fig.update_layout(height=620, title=A)
+style.legend_below(fig, y=-0.12)
+fig.show()
+"""),
+("md", "## What it bred and burned"),
+("code", """
+fig = make_subplots(rows=1, cols=2, subplot_titles=("mass in the assembly (kg)", "share of its plutonium (%)"))
+groups = (("fissile_kg", "fissile (U233, U235, Pu239, Pu241)"), ("Pu_kg", "plutonium"), ("U235_kg", "U235"), ("MA_kg", "minor actinides"))
+for (col, name), colour in zip(groups, style.CATEGORICAL):
+    fig.add_scatter(x=h["day"], y=h[col], mode="lines", name=name, line=dict(color=colour), legendgroup="mass",
+                    hovertemplate="day %{x:.0f}: %{y:.3f} kg", row=1, col=1)
+for i, n in enumerate(tracker.PU):
+    if h["Pu_kg"].max() > 1e-6 and f"{n}_kg" in h:
+        fig.add_scatter(x=h["day"], y=100 * h[f"{n}_kg"] / h["Pu_kg"].where(h["Pu_kg"] > 1e-6), mode="lines", name=n,
+                        line=dict(color=style.CATEGORICAL[i], dash="dash"), hovertemplate="day %{x:.0f}: %{y:.1f} %", row=1, col=2)
+cycle_lines(fig)
+fig.update_xaxes(title_text="irradiation day")
+fig.update_yaxes(rangemode="tozero")
+fig.update_layout(height=480, title=f"{A} (solid = mass, dashed = isotope share)")
+style.legend_below(fig, y=-0.2)
+fig.show()
+"""),
+("md", "## Along its height\nBurnup of each axial zone, one segment per cycle.  Runs without axial zones show one bar."),
+("code", """
+z = tracker.zone_history(RUN, A)
+cyc = sorted(z["cycle"].unique())
+ramp = style.SEQ_BLUE[2:]
+fig = go.Figure()
+for i, c in enumerate(cyc):
+    s = z[z["cycle"] == c]
+    fig.add_bar(y=[f"zone {k}" for k in s["zone"]], x=s["burnup_cycle_mwd_kg"], orientation="h", name=f"cycle {c}",
+                marker_color=ramp[round(i * (len(ramp) - 1) / max(len(cyc) - 1, 1))],
+                hovertemplate="%{y}: %{x:.1f} MWd/kg")
+end = z[z["cycle"] == cyc[-1]]
+fig.update_layout(barmode="stack", height=420, xaxis_title="MWd/kg HM",
+                  title=f"peak / mean along the height: {end['burnup_mwd_kg'].max() / end['burnup_mwd_kg'].mean():.2f} (zone 0 = bottom)")
+style.legend_below(fig, y=-0.25)
+fig.show()
+"""),
+("md", """
+## Cooling before reprocessing
+Decay heat of the whole assembly after its last depletion step (an assembly still in the core: as if it
+were discharged now), against the 5 kW per assembly limit used for campaign 2.
+"""),
+("code", """
+LIMIT_KW = 5.0
+heat = tracker.decay_heat(RUN, A)
+ready = tracker.days_below(heat, LIMIT_KW)
+s = heat[heat["cooling_days"] > 0]
+fig = go.Figure()
+for col, name, colour in (("kw", "total", style.INK), ("fission_products_kw", "fission products", style.CATEGORICAL[0]),
+                          ("heavy_metal_kw", "heavy metal", style.CATEGORICAL[1])):
+    fig.add_scatter(x=s["cooling_days"], y=s[col], mode="lines+markers", name=name, line=dict(color=colour), marker=dict(color=colour),
+                    hovertemplate="%{x:.0f} d: %{y:.2f} kW")
+fig.add_hline(LIMIT_KW, line=dict(color=style.MUTED, dash="dash", width=1), annotation_text=f"{LIMIT_KW:g} kW limit")
+fig.update_layout(title=f"{A}: below {LIMIT_KW:g} kW after {ready:.0f} days", height=480,
+                  xaxis=dict(type="log", title="days since shutdown"), yaxis=dict(type="log", title="kW per assembly"))
+fig.show()
+heat.round(3)
+"""),
+("md", "## Its companions\nEvery assembly of the same type loaded in the same cycle: how typical was this one?"),
+("code", """
+peers = asm[(asm["assembly_type"] == me["assembly_type"]) & (asm["cycle_loaded"] == me["cycle_loaded"])].sort_values("burnup_mwd_kg", ascending=False)
+print(f"{len(peers)} loaded together; burnup {peers['burnup_mwd_kg'].min():.1f}–{peers['burnup_mwd_kg'].max():.1f} MWd/kg, "
+      f"this one ranks {list(peers['assembly']).index(A) + 1}")
+peers[["assembly", "cycles", "burnup_mwd_kg", "status", "slots"]].round(1).reset_index(drop=True)
+"""),
+]
+
+
+def main(execute: bool, only: str = "") -> None:
     for old in ("01_criticality.ipynb", "02_breeding.ipynb", "03_flux_spectra.ipynb", "04_leakage.ipynb",
                 "05_inventories.ipynb"):
         p = HERE / old
         if p.exists() and old not in NOTEBOOKS:
             p.unlink()
     owner = HERE.stat()
-    for name, cells in NOTEBOOKS.items():
+    chosen = {k: v for k, v in NOTEBOOKS.items() if k.startswith(only)}
+    for name, cells in chosen.items():
         nbf.write(nb(cells), HERE / name)
         if os.geteuid() == 0:       # via run_openmc.sh: hand the file back so JupyterLab can save it
             os.chown(HERE / name, owner.st_uid, owner.st_gid)
         print("wrote", name)
     if execute:
-        failed = [name for name in NOTEBOOKS if not replay(name)]
+        failed = [name for name in chosen if not replay(name)]
         print("all notebooks OK" if not failed else f"FAILED: {', '.join(failed)}")
         sys.exit(1 if failed else 0)
 
@@ -1363,4 +1542,4 @@ def replay(name: str) -> bool:
     return True
 
 if __name__ == "__main__":
-    main("--execute" in sys.argv)
+    main("--execute" in sys.argv, sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else "")

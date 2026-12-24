@@ -15,8 +15,9 @@ cover cycle runs, rod programmes, pin-level and GPU runs without `postprocess.py
 | `06_spectra_and_leakage.ipynb` | Driver-fuel spectrum per lethargy BOC vs EOC; radial/axial leakage per source neutron |
 | `07_pin_level_runs.ipynb` | Pin-level (`__pins`) runs next to their smeared twins: pin − smeared search bias per cycle, k/CR/TRU/reload scale, axial burnup shape, axial peaking core map and local peak burnup, nuclides by axial zone, hours per cycle |
 | `08_blanket_breeding.ipynb` | One run's blankets: net fissile change per cycle by zone (drivers vs blankets), hex map of fissile gain / Pu/HM / Pu240/Pu per blanket, fissile and Pu grade through a cycle, buildup with residence and the discharged blankets, Pu/HM by axial zone, blanket gain across runs |
+| `09_assembly_tracker.ipynb` | One assembly from loading to discharge: path across the core map, power and burnup per step, fissile/Pu/MA masses and Pu vector, burnup by axial zone and cycle, decay heat against the 5 kW limit, the assemblies loaded with it |
 
-Shared code is in `../analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`, `breeding`); keep notebook
+Shared code is in `../analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`, `breeding`, `tracker`); keep notebook
 cells thin and put reusable loaders there.
 
 ## Editing
@@ -26,6 +27,7 @@ The notebooks are generated, with outputs cleared, by `_build.py`. Change a note
 ```bash
 ./run_openmc.sh python notebooks/_build.py            # rewrite the .ipynb files
 ./run_openmc.sh python notebooks/_build.py --execute  # and execute each one as a smoke test
+./run_openmc.sh python notebooks/_build.py --only 09  # one notebook; the others keep their saved outputs
 ```
 
 Edits made in JupyterLab are overwritten by the next build, so copy any change worth keeping

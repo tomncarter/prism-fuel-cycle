@@ -174,7 +174,8 @@ class HistoryCounter:
         self.logs: dict[str, dict] = doc.get("logs", {})                # path -> {batches, particles, key, off}
         self.running: list[dict] = []
         self.last_rate: dict[str, dict] = doc.get("last_rate", {})      # card -> OpenMC's own rates
-        self._settings: dict[str, int] = {}
+        self.phases: dict[str, float] = doc.get("phases", {})           # "gpu/solve/active" -> histories
+        self.cpu_rate: dict[str, dict] = doc.get("cpu_rate", {})        # run -> OpenMC's rates, last CPU transport
         self._owner_cache: dict[str, tuple[float, str | None]] = {}
 
     # -- ownership
@@ -198,12 +199,26 @@ class HistoryCounter:
         return owner
 
     @staticmethod
-    def _particles(log: Path) -> int | None:
+    def _settings(log: Path) -> tuple[int, int] | None:
+        """(particles per batch, inactive batches) of the transport writing `log`."""
         try:
-            m = re.search(r"<particles>\s*(\d+)", (log.parent / "settings.xml").read_text())
+            text = (log.parent / "settings.xml").read_text()
         except OSError:
             return None
-        return int(m.group(1)) if m else None
+        p = re.search(r"<particles>\s*(\d+)", text)
+        i = re.search(r"<inactive>\s*(\d+)", text)
+        return (int(p.group(1)), int(i.group(1)) if i else 0) if p else None
+
+    def _count(self, key: str, st: dict, last: int) -> None:
+        """Add batches st["batches"]+1 .. last, split at the last inactive batch."""
+        first, n = st["batches"], st["particles"]
+        self.totals[key] = self.totals.get(key, 0.0) + (last - first) * n
+        cut = min(max(st["inactive"], first), last)
+        for phase, batches in (("inactive", cut - first), ("active", last - cut)):
+            if batches:
+                k = f"{key}/{phase}"
+                self.phases[k] = self.phases.get(k, 0.0) + batches * n
+        st["batches"] = last
 
     # -- one poll
     def poll(self, active_runs: list[Path], jobs: list[dict]) -> None:
@@ -223,10 +238,13 @@ class HistoryCounter:
             log = Path(path)
             st = self.logs.get(path)
             if st is None:
-                p = self._particles(log)
+                p = self._settings(log)
                 if p is None:
                     continue
-                st = self.logs[path] = dict(batches=0, particles=p, key=key, off=0, card=card, done=False)
+                st = self.logs[path] = dict(batches=0, particles=p[0], inactive=p[1], key=key, off=0, card=card,
+                                            done=False)
+            elif "inactive" not in st:               # state saved before the phase split
+                st["inactive"] = (self._settings(log) or (0, 0))[1]
             try:
                 with open(log, "rb") as f:
                     f.seek(st["off"])
@@ -237,28 +255,34 @@ class HistoryCounter:
             text, st["off"] = chunk[:cut], st["off"] + len(chunk[:cut].encode())
             last = max((int(b) for b in BATCH_RE.findall(text)), default=st["batches"])
             if last > st["batches"]:
-                self.totals[key] = self.totals.get(key, 0.0) + (last - st["batches"]) * st["particles"]
-                st["batches"] = last
+                self._count(key, st, last)
             rates = dict(RATE_RE.findall(text))
+            run = log.parts[-4] if key == "gpu/solve" else log.parts[-5]
             if rates and not st["done"]:
                 st["done"] = True
                 self.transports[key] = self.transports.get(key, 0) + 1
+                ok = {k: float(v) for k, v in rates.items() if float(v) > 0}   # 0 = no such batches
                 if card:
-                    self.last_rate[card] = {k: float(v) for k, v in rates.items()}
+                    self.last_rate[card] = ok
+                elif key.startswith("cpu/"):
+                    self.cpu_rate[run] = ok
             if not st["done"]:
-                running.append(dict(key=key, card=card, run=log.parts[-4] if key == "gpu/solve" else log.parts[-5],
+                running.append(dict(key=key, card=card, run=run,
                                     batches=st["batches"], particles=st["particles"]))
         for gone in set(self.logs) - set(found):   # job dir deleted: finished
             st = self.logs.pop(gone)
             if not st["done"]:
                 self.transports[st["key"]] = self.transports.get(st["key"], 0) + 1
         self.running = running
+        names = {r.name for r in active_runs}
+        self.cpu_rate = {r: v for r, v in self.cpu_rate.items() if r in names}
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(dict(totals=self.totals, transports=self.transports, logs=self.logs,
-                                       last_rate=self.last_rate, time=time.time()), indent=1))
+                                       last_rate=self.last_rate, phases=self.phases, cpu_rate=self.cpu_rate,
+                                       time=time.time()), indent=1))
         os.replace(tmp, self.path)
 
     def emit(self, m: Metrics) -> None:
@@ -266,6 +290,10 @@ class HistoryCounter:
             backend, kind = key.split("/")
             m.add("prism_histories_total", v, dict(host=self.host, backend=backend, kind=kind),
                   "Neutron histories finished (lifetime); rate() = particles per second", "counter")
+        for key, v in self.phases.items():
+            backend, kind, phase = key.split("/")
+            m.add("prism_histories_phase_total", v, dict(host=self.host, backend=backend, kind=kind, phase=phase),
+                  "Neutron histories by batch phase (since 2026-12-24); rate() = particles per second", "counter")
         for key, v in self.transports.items():
             backend, kind = key.split("/")
             m.add("prism_transports_total", v, dict(host=self.host, backend=backend, kind=kind),
@@ -279,6 +307,10 @@ class HistoryCounter:
             for phase, v in rates.items():
                 m.add("prism_gpu_openmc_rate_particles_per_second", v, dict(host=self.host, card=card, phase=phase),
                       "OpenMC's calculation rate in the last finished solve on the card")
+        for run, rates in self.cpu_rate.items():
+            for phase, v in rates.items():
+                m.add("prism_cpu_openmc_rate_particles_per_second", v, dict(host=self.host, run=run, phase=phase),
+                      "OpenMC's calculation rate in the run's last finished CPU transport")
 
 
 # ------------------------------------------------------------------ GPUs

@@ -46,6 +46,13 @@ RUN cd /opt/openmc-src \
     && grep -q '^ *device_data_ = static_cast<T\*>(omp_get_mapped_ptr' include/openmc/shared_array.h \
     && sed -i "0,/^#include/s//#include <omp.h>\n#include/" include/openmc/shared_array.h
 
+# neighbor_list_find_cell lacks upstream's reset of the deeper coordinate levels (2026-12-24).  A universe fill never
+# sets coord.lattice, so a neutron that leaves the core through a fuel assembly's pin lattice and re-enters through an
+# assembly with a universe fill at that level (the movable rods) can keep the fuel's lattice there.
+RUN cd /opt/openmc-src \
+    && perl -0pi -e 's/(bool neighbor_list_find_cell\(Particle& p\)\s*\{\n)/$1  \/\/ Reset all the deeper coordinate levels (as upstream).\n  for (int i = p.n_coord_; i < COORD_SIZE; i++) {\n    p.coord_[i].reset();\n  }\n\n/' src/geometry.cpp \
+    && sed -n '/^bool neighbor_list_find_cell/,/^}/p' src/geometry.cpp | grep -q 'coord_\[i\].reset()'
+
 WORKDIR /opt/openmc-src
 RUN if [ -n "${GPU_DEVICE}" ]; then \
         TGT="-fopenmp-targets=spir64_gen -mllvm -indvars-widen-indvars=false -Xopenmp-target-backend \"-device ${GPU_DEVICE} ${GPU_BACKEND_OPTS}\""; \

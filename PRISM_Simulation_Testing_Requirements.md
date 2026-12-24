@@ -25,10 +25,10 @@ Computed conversion ratio (CR = fissile production / fissile destruction per cyc
 ## T2 — Burnup and Fuel Performance
 
 **T2.1 — Average discharge burnup**
-Computed average discharge burnup must agree with Triplett 2012 Table II within ±5 MWd/kg HM: target 87.51 MWd/kg HM (UNF Recycle), 106.3 (Breakeven/Breeder/Weapons Pu). This cross-checks the depletion timestep and batch management logic.
+Computed average discharge burnup must agree with Triplett 2012 Table II within ±5 MWd/kg HM: target 87.51 MWd/kg HM (UNF Recycle), 106.3 (Breakeven/Weapons Pu), 103.2 (Breeder). This cross-checks the depletion timestep and batch management logic.
 
 **T2.2 — Peak discharge burnup**
-Peak discharge burnup (hottest assembly in the outgoing batch) must not exceed the Triplett 2012 Table II values by more than 5%: 122.7 MWd/kg HM (UNF Recycle), ~147 MWd/kg HM (Breakeven/Breeder). Exceedance would indicate a shuffling pattern error producing unrealistic peaking.
+Peak discharge burnup (hottest assembly in the outgoing batch) must not exceed the Triplett 2012 Table II values by more than 5%: 122.7 MWd/kg HM (UNF Recycle), 147.3 (Breakeven), 144.0 (Breeder), 146.4 (Weapons Pu). Exceedance would indicate a shuffling pattern error producing unrealistic peaking.
 
 **T2.3 — TRU weight fraction at BOC**
 Fresh fuel TRU weight fraction (inner/outer zone) must match Triplett 2012 Table II within ±1 wt%: inner 18.9%, outer 22.7% (UNF Recycle); ~21% (Breakeven/Breeder). This verifies the material transfer and fresh fuel fabrication logic.

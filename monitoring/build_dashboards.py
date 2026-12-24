@@ -100,6 +100,9 @@ class Board:
 PPS = 'sum(rate(prism_histories_total[5m]))'
 SHORT_RUN = [{"id": "renameByRegex", "options": {"regex": r"prism_(.*)_k103_rods__.*", "renamePattern": "$1"}}]
 
+SHORT_RATE = [{"id": "renameByRegex", "options": {"regex": r"(\S+) prism_(.*)_k103_rods__\S* (\w+)",
+                                                  "renamePattern": "$1 $2 $3"}}]
+
 
 def overview() -> Board:
     b = Board("prism-overview", "PRISM overview", refresh="10s")
@@ -123,6 +126,24 @@ def overview() -> Board:
     b.stat("GPU power (W)", "sum(prism_gpu_power_watts)", unit="watt", w=4, h=3, color="red", graph=False)
     b.stat("GPU energy (range)", "sum(increase(prism_gpu_energy_joules_total[$__range])) / 3.6e6", unit="kwatth",
            w=4, h=3, color="red", graph=False, decimals=1)
+    b.row("Inactive and active batches")
+    for name, be, color in (("GPU", "gpu", "purple"), ("CPU", "cpu", "green")):
+        for phase in ("inactive", "active"):
+            b.stat(f"{name} {phase} / s",
+                   f'sum(rate(prism_histories_phase_total{{backend="{be}",phase="{phase}"}}[5m]))',
+                   unit="short", w=6, h=4, color=color if phase == "active" else "text", decimals=2,
+                   description="Histories of this phase finished per second of wall time, all hosts, 5 min rate. Inactive "
+                               "batches only converge the fission source; tallies use the active ones.")
+    b.ts("Particles per second by phase",
+         ('sum by (backend, phase) (rate(prism_histories_phase_total[5m]))', "{{backend}} {{phase}}"),
+         unit="short", w=8, h=8, stack=True, description="Wall-clock throughput: how the work divides between phases.")
+    b.ts("GPU speed in each phase (last solve)",
+         ("prism_gpu_openmc_rate_particles_per_second", "{{host}} {{card}} {{phase}}"), unit="short", w=8, h=8,
+         description="OpenMC's own calculation rate while in that phase, per card; excludes startup and data loading.")
+    b.ts("CPU speed in each phase (last companion)",
+         ("prism_cpu_openmc_rate_particles_per_second", "{{host}} {{run}} {{phase}}"), unit="short", w=8, h=8,
+         transformations=SHORT_RATE,
+         description="OpenMC's own calculation rate while in that phase, per run's CPU axial companion.")
     b.row("Hosts")
     b.ts("GPU busy", ("prism_gpu_busy_ratio", "{{host}} {{card}}"), unit="percentunit", w=8)
     b.ts("CPU busy", ('1 - avg by (host) (rate(node_cpu_seconds_total{mode="idle"}[1m]))', "{{host}}"),

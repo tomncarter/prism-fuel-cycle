@@ -48,12 +48,30 @@ def _wt_to_atom(wt: dict) -> dict:
     return {n: v / tot for n, v in mol.items()}
 
 
+def _match_fissile(vec: dict, share: float) -> dict:
+    """`vec` (atom fractions) with Pu239 + Pu241 scaled to `share` of the TRU by WEIGHT; the rest is scaled down.
+    The mix inside each of the two groups is kept (assumed: Triplett gives only the two totals)."""
+    wt = {n: x * openmc.data.atomic_mass(n) for n, x in vec.items()}
+    fis = {"Pu239", "Pu241"}
+    f = sum(w for n, w in wt.items() if n in fis)
+    r = sum(wt.values()) - f
+    return _wt_to_atom({n: w * (share / f if n in fis else (1.0 - share) / r) for n, w in wt.items()})
+
+
+# Triplett 2012 Table II, fissile Pu wt% / TRU wt% (2026-12-24).  UNF: mean of inner 11.3/18.9 and outer 13.5/22.7.
+TRIPLETT_FISSILE_SHARE = {"triplett_unf": 0.5 * (11.3 / 18.9 + 13.5 / 22.7), "triplett_breakeven": 15.8 / 21.1,
+                          "triplett_breeder": 15.6 / 20.9}
+
 # Vectors for the driver's "pu_vector" (atom fractions).  A TRU vector may carry
 # Np/Am/Cm; the loadout's "pu_hm_frac" is then the TRU/HM fraction.
 PU_VECTORS = {
     "reactor_grade": PU_VEC_REACTOR_GRADE,
     "weapons_grade": PU_VEC_WEAPONS_GRADE,
     "lwr_sf_tru":    _wt_to_atom(TRU_WT_LWR_SF),
+    # benchmark cores: our feed mix with Triplett's fissile share (weapons_grade already matches: 0.939 vs 0.940)
+    "triplett_unf":  _match_fissile(_wt_to_atom(TRU_WT_LWR_SF), TRIPLETT_FISSILE_SHARE["triplett_unf"]),
+    "triplett_breakeven": _match_fissile(PU_VEC_REACTOR_GRADE, TRIPLETT_FISSILE_SHARE["triplett_breakeven"]),
+    "triplett_breeder":   _match_fissile(PU_VEC_REACTOR_GRADE, TRIPLETT_FISSILE_SHARE["triplett_breeder"]),
 }
 
 # Default for backward compatibility

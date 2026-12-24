@@ -73,6 +73,7 @@ from openmc.deplete.helpers import FluxCollapseHelper
 from uncertainties import ufloat
 
 from fuel_cycle.gpu_transport import GPUUnavailable, submit
+from fuel_cycle.seeds import set_lib_seed, set_seed
 
 DIRECT_NUCLIDES = ("U234", "U235", "U236", "U238", "Np237", "Pu238", "Pu239", "Pu240",
                    "Pu241", "Pu242", "Am241", "Am243")
@@ -252,7 +253,9 @@ class GPUCoupledOperator(CoupledOperator):
                  workdir: Path, source_path: Optional[Path] = None, warm_inactive: int = 5,
                  energies=None, direct_nuclides=DIRECT_NUCLIDES, direct_reactions=DIRECT_REACTIONS,
                  timeout_s: float = 4 * 3600, label: str = "", axial_settings: Optional[dict] = None,
-                 cards: int = 1, trim_eps: Optional[float] = None, **kwargs):
+                 cards: int = 1, trim_eps: Optional[float] = None,
+                 trim_dump: Optional[Path] = None, draw_seed=None,
+                 first_active: Optional[int] = None, **kwargs):
         if energies is None:
             from openmc.mgxs import GROUP_STRUCTURES
             energies = GROUP_STRUCTURES[FLUX_GROUPS]
@@ -279,6 +282,9 @@ class GPUCoupledOperator(CoupledOperator):
         self.timing: dict = defaultdict(float)         # sub-phase -> wall seconds (see _timed)
         self.solves: list[dict] = []                   # per transport: where its wall time went
         self.trim_eps = trim_eps
+        self.first_active = first_active    # active batches of a cold-started solve (a cycle's first); None: as the others
+        self.draw_seed = draw_seed      # draw_seed(kind) -> a new recorded seed (fuel_cycle/seeds.py)
+        self.trim_dump = trim_dump      # write each solve's dropped nuclides here (search trimming)
         self._trim_flux: Optional[dict] = None         # {material id: group flux} of the last GPU solve
         self._trim_stats: Optional[dict] = None        # this solve's trim summary (for self.solves)
 
@@ -343,6 +349,9 @@ class GPUCoupledOperator(CoupledOperator):
         temps = {m: openmc.lib.materials[int(m)].temperature for m in dens}
         keep = keep_sets(dens, self._trim_flux, list(self._rate_helper.nuclides), temps,
                          self._energies, self.trim_eps, self._direct_nuclides)
+        if getattr(self, "trim_dump", None):
+            from fuel_cycle.nuclide_trim import write_dropped
+            write_dropped(self.trim_dump, dens, keep, {m: openmc.lib.materials[int(m)].name for m in dens})
         full = np.mean([len(d) for d in dens.values()])
         kept = np.mean([len(k) for k in keep.values()])
         self._trim_stats = {"trim_eps": self.trim_eps, "nuclides_full": round(float(full), 1),
@@ -385,12 +394,19 @@ class GPUCoupledOperator(CoupledOperator):
             t.append(_text(tag, val))
         ET.ElementTree(root).write(path, xml_declaration=True, encoding="utf-8")
 
-    def _settings_xml(self, path: Path, warm: bool) -> None:
+    def _new_seed(self, kind: str) -> Optional[int]:
+        draw = getattr(self, "draw_seed", None)
+        return draw(kind) if draw else None
+
+    def _settings_xml(self, path: Path, warm: bool, seed: Optional[int] = None) -> None:
         tree = ET.parse(path)
         s = tree.getroot()
         g = self.gpu_settings
         inactive = min(self.warm_inactive, g["inactive"]) if warm else g["inactive"]
-        batches = g["batches"] - g["inactive"] + inactive
+        active = g["batches"] - g["inactive"]
+        if not warm and getattr(self, "first_active", None):
+            active = self.first_active
+        batches = active + inactive
         for tag, val in (("particles", g["particles"]), ("batches", batches), ("inactive", inactive)):
             el = s.find(tag)
             if el is None:
@@ -410,6 +426,7 @@ class GPUCoupledOperator(CoupledOperator):
             for src in s.findall("source"):
                 s.remove(src)
             ET.SubElement(s, "source", type="file", file=str(self.source_path))
+        set_seed(s, seed)
         tree.write(path, xml_declaration=True, encoding="utf-8")
 
     # ------------------------------------------------------------ transport
@@ -431,7 +448,8 @@ class GPUCoupledOperator(CoupledOperator):
         with self._timed("export", rec):
             self._tallies_xml(xml / "tallies.xml")
             warm = self.source_path is not None and self.source_path.exists()
-            self._settings_xml(xml / "settings.xml", warm)
+            rec["seed"] = self._new_seed("depletion")
+            self._settings_xml(xml / "settings.xml", warm, rec["seed"])
         if self._trim_stats:
             rec.update(self._trim_stats)
         sp_path = xml / "statepoint.h5"
@@ -516,6 +534,7 @@ class GPUCoupledOperator(CoupledOperator):
             self._last_statepoint = None
             self.backends.append("cpu")
             with self._timed("cpu_fallback"):
+                set_lib_seed(self._new_seed("depletion_cpu"))
                 return super().__call__(vec, source_rate)   # openmc.lib.run(), helper reads its tallies
         keff, self._last_statepoint = solved
         t0 = time.time()
@@ -577,7 +596,7 @@ class GPUCoupledOperator(CoupledOperator):
         ET.ElementTree(new).write(out / "tallies.xml", xml_declaration=True, encoding="utf-8")
         return out
 
-    def _axial_settings_xml(self, path: Path, source: Optional[Path]) -> None:
+    def _axial_settings_xml(self, path: Path, source: Optional[Path], seed: Optional[int] = None) -> None:
         tree = ET.parse(path)
         s = tree.getroot()
         a = self.axial_settings
@@ -598,6 +617,7 @@ class GPUCoupledOperator(CoupledOperator):
             for src in s.findall("source"):
                 s.remove(src)
             ET.SubElement(s, "source", type="file", file=str(source))
+        set_seed(s, seed)
         tree.write(path, xml_declaration=True, encoding="utf-8")
 
     def _launch_axial(self, step: int) -> None:
@@ -617,7 +637,7 @@ class GPUCoupledOperator(CoupledOperator):
         if self.source_path is not None and self.source_path.exists():
             source = run / "source.h5"         # the next GPU solve overwrites source_path
             shutil.copyfile(self.source_path, source)
-        self._axial_settings_xml(run / "settings.xml", source)
+        self._axial_settings_xml(run / "settings.xml", source, self._new_seed("axial"))
         log = open(run / "openmc.log", "w")
         proc = subprocess.Popen(["openmc"], cwd=run, stdout=log, stderr=subprocess.STDOUT)
         self.timing["axial_launch"] += time.time() - t_launch

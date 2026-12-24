@@ -64,6 +64,8 @@ from fuel_cycle.nfrc import (
     nuclide_element, electrorefine, decay, fabricate, compute_tru_metrics, atomic_mass,
 )
 from fuel_cycle.batch_manager import BatchConfig, BatchManager
+from fuel_cycle.nuclide_trim import DROPPED_FILE, latest_dropped, trim_materials
+from fuel_cycle.seeds import SeedLog
 from fuel_cycle.smeared import Smearer
 from fuel_cycle.shuffle import (STRATEGIES, apply_plan, candidate_plans, plan_shuffle, symmetric_stagger,
                                 symmetry_groups)
@@ -230,6 +232,17 @@ class CycleRunnerConfig:
     # Nuclide trimming of GPU depletion transports (fuel_cycle/nuclide_trim.py; None: off; 1e-4
     # benchmarked: 2.3x, +16 +- 13 pcm).  Run dir gets __trim<eps>.
     gpu_trim_eps: Optional[float] = None
+    # leave the same nuclides out of the GPU search transports (nuclide_trim.trim_materials)
+    gpu_trim_searches: bool = False
+    # GPU depletion batches (campaign 2, bench/batch_convergence.py); None = the campaign 1 behaviour:
+    # warm_inactive for depletion too, and the profile's active batches in a cycle's first (cold) solve.
+    gpu_deplete_warm_inactive: Optional[int] = None
+    # gpu_first_active also adds a search-model solve of the same size at the BOC rod position
+    # (_bos_reference), so the pin/smeared bias isn't limited by the search's statistics.
+    gpu_first_active: Optional[int] = None
+    # Every transport gets its own random seed, recorded in seeds.jsonl (fuel_cycle/seeds.py).
+    # Base seed; None = from the run directory's name.
+    seed: Optional[int] = None
     # Never fall back to the CPU for a transport (gpu_transport.set_strict): wait for a worker,
     # resubmit failed jobs, else stop the run (resume with jobq.py restart).  Physics unchanged,
     # so the run dir name is too.
@@ -465,6 +478,7 @@ class CycleRunner:
         self._asm_vol: dict = {}         # assembly type -> fuel volume per assembly (cm3)
         self._pin_lattices: Optional[dict] = None   # assembly type -> PinLattice (pin-level)
         self._warm_key: Optional[tuple] = None   # core of run_dir/search_source.h5 (warm starts)
+        self._dropped: Optional[tuple] = None    # ((file, mtime), {material name: nuclides}) for _trim_search
         self._last_search_warm = False
         self._last_search_backend = "cpu"
         self._ref_mats: dict = {}        # assembly type -> zone-default material (volume set)
@@ -472,6 +486,7 @@ class CycleRunner:
         self._driver_types: frozenset = frozenset()
         self._blanket_types: frozenset = frozenset()
         self._timing: dict = {}          # this cycle's wall-clock record -> cycle_NNN/timing.json
+        self._seeds: Optional[SeedLog] = None
         self._search_kind = "search"     # what _search_keff is searching for ("rod", "reload")
         self._stuck_slot: Optional[tuple] = None   # (q, r) of a bank rod held out (_stuck_rod_check)
 
@@ -606,6 +621,10 @@ class CycleRunner:
             "gpu_deplete_profile": cfg.gpu_deplete_profile if cfg.depletion_backend == "gpu" else None,
             "gpu_axial_profile": cfg.gpu_axial_profile if cfg.depletion_backend == "gpu" else None,
             "gpu_trim_eps": cfg.gpu_trim_eps if cfg.depletion_backend == "gpu" else None,
+            "gpu_trim_searches": cfg.gpu_trim_searches,
+            "gpu_deplete_warm_inactive": cfg.gpu_deplete_warm_inactive,
+            "gpu_first_active": cfg.gpu_first_active,
+            "seed_base": self.seeds.base,          # None: run from before seeds.jsonl, OpenMC default seed
             "gpu_strict": cfg.gpu_strict,
             "search_model": "smeared" if self._smeared_search else "same",
             "k_target": cfg.k_target,
@@ -813,7 +832,8 @@ class CycleRunner:
         """The depletion operator for cfg.depletion_backend.  Call before chdir(cycle_dir)."""
         cfg = self.cfg
         if cfg.depletion_backend != "gpu":
-            return lambda: openmc.deplete.CoupledOperator(model, cfg.chain_file, prev_results=prev_results,
+            from fuel_cycle.seeds import SeededCoupledOperator
+            return lambda: SeededCoupledOperator(self._draw_seed, model, cfg.chain_file, prev_results=prev_results,
                                                           **self._rate_kwargs())
         from openmc.mgxs import GROUP_STRUCTURES
         from fuel_cycle.gpu_deplete import GPUCoupledOperator
@@ -823,14 +843,18 @@ class CycleRunner:
         prof = RUN_PROFILES[cfg.gpu_deplete_profile]
         kw = dict(gpu_settings={k: prof[k] for k in ("particles", "batches", "inactive")},
                   spool=self.run_dir.resolve() / "gpu_spool", workdir=work, source_path=work / "source.h5",
-                  warm_inactive=cfg.warm_inactive, energies=GROUP_STRUCTURES[cfg.flux_groups],
+                  warm_inactive=(cfg.warm_inactive if cfg.gpu_deplete_warm_inactive is None
+                                 else cfg.gpu_deplete_warm_inactive),
+                  first_active=cfg.gpu_first_active, energies=GROUP_STRUCTURES[cfg.flux_groups],
                   direct_nuclides=cfg.flux_direct_nuclides, direct_reactions=cfg.flux_direct_reactions,
                   timeout_s=cfg.gpu_timeout_s, label=self.run_dir.name, cards=cfg.gpu_cards,
                   trim_eps=cfg.gpu_trim_eps,
+                  trim_dump=work / DROPPED_FILE if cfg.gpu_trim_searches else None,
                   axial_settings=({k: RUN_PROFILES[cfg.gpu_axial_profile][k]
                                    for k in ("particles", "batches", "inactive")}
                                   if cfg.gpu_axial_profile else None))
-        return lambda: GPUCoupledOperator(model, cfg.chain_file, prev_results=prev_results, **kw)
+        return lambda: GPUCoupledOperator(model, cfg.chain_file, prev_results=prev_results,
+                                          draw_seed=self._draw_seed, **kw)
 
     def _deplete(self, model: openmc.Model, cycle_dir: str, cycle: int) -> str:
         """Run (or resume) this cycle's depletion; return the results path."""
@@ -887,9 +911,11 @@ class CycleRunner:
         return {"depletion_detail": det}
 
     def _model(self, in_core: dict, mats: dict, profile: str, rods: dict,
-               smeared: bool = False, warm_source: Optional[Path] = None) -> openmc.Model:
+               smeared: bool = False, warm_source: Optional[Path] = None,
+               seed_kind: Optional[str] = None) -> openmc.Model:
         """The core with `mats` ({assembly: [zone materials]}) and absorbers at `rods`.
-        warm_source: a fission-source file to start from (warm_settings)."""
+        warm_source: a fission-source file to start from (warm_settings).  seed_kind: draw a
+        new random seed recorded under this name (None for depletion, whose operator draws one per solve)."""
         model = build_model_per_assembly(
             positions=self._positions_for(in_core),
             per_asm_fuel_mats=mats,
@@ -899,7 +925,18 @@ class CycleRunner:
             pin_lattices=None if smeared else self._pin_lattices,
             rods=rods,
         )
+        if seed_kind is not None:
+            model.settings.seed = self._draw_seed(seed_kind)
         return model
+
+    @property
+    def seeds(self) -> SeedLog:
+        if self._seeds is None:
+            self._seeds = SeedLog(self.run_dir, self.cfg.seed)
+        return self._seeds
+
+    def _draw_seed(self, kind: str) -> Optional[int]:
+        return self.seeds.draw(kind, (self._timing or {}).get("cycle"))
 
     # ------------------------------------------------------------ search transport
 
@@ -935,8 +972,8 @@ class CycleRunner:
 
         if cfg.search_backend == "gpu":
             from fuel_cycle.gpu_transport import GPUUnavailable, submit
-            model = self._model(in_core, mats, cfg.gpu_search_profile, rods,
-                                smeared=self._smeared_search, warm_source=source)
+            model = self._model(in_core, self._trim_search(mats), cfg.gpu_search_profile, rods,
+                                smeared=self._smeared_search, warm_source=source, seed_kind=self._search_kind)
             xml = workdir / "xml"
             model.export_to_xml(directory=str(xml))
             new_src = workdir / "source_gpu.h5"
@@ -952,7 +989,7 @@ class CycleRunner:
                 print(f"  WARNING: GPU search transport unavailable ({e}); running it on the CPU")
 
         model = self._model(in_core, mats, cfg.search_profile, rods, smeared=self._smeared_search,
-                            warm_source=source)
+                            warm_source=source, seed_kind=self._search_kind)
         if cfg.search_warm_start:
             model.settings.sourcepoint = {"batches": [model.settings.batches], "separate": True,
                                           "write": True, "overwrite": True}
@@ -964,6 +1001,20 @@ class CycleRunner:
         self._keep_warm(src if cfg.search_warm_start and src.exists() else None, key)
         self._last_search_warm, self._last_search_backend = use, "cpu"
         return k.n, k.s, use
+
+    def _trim_search(self, mats: dict) -> dict:
+        """gpu_trim_searches: the search materials without the nuclides the depletion operator's
+        last solve dropped; unchanged when off or before the first trimmed solve."""
+        if not self.cfg.gpu_trim_searches:
+            return mats
+        path = latest_dropped(self.run_dir)
+        if path is None:
+            return mats
+        key = (path, path.stat().st_mtime_ns)
+        if self._dropped is None or self._dropped[0] != key:
+            self._dropped = (key, json.loads(path.read_text()))
+        shared = [self._base_mats_dict[k] for k in ("ht9", "sodium")]
+        return trim_materials(mats, self._dropped[1], {n for m in shared for n in m.get_nuclides()})
 
     def _keep_warm(self, src: Optional[Path], key: tuple) -> None:
         """Make src the warm-start source for core `key` (None: no warm source)."""
@@ -1085,8 +1136,11 @@ class CycleRunner:
             with self._timed("rod_search"):
                 pos = self._rod_search(state.in_core, mats, cycle,
                                        Path(cycle_dir) / "rod_search", last, bias)
-            t_dep = time.time()
             last = pos["insertion"]
+            if i == 0 and self._reference_wanted:
+                with self._timed("bos_reference"):
+                    pos.update(self._bos_reference(state.in_core, mats, last, Path(cycle_dir) / "bos_reference"))
+            t_dep = time.time()
             print(f"  step {i}/{len(timesteps)}: bank at {last:.3f} ({pos['status']})")
             model = self._model(state.in_core, per_asm_mats, cfg.profile, self._rods(last))
             make_operator = self._operator(model, cycle_dir, prev)
@@ -1103,7 +1157,7 @@ class CycleRunner:
                 os.chdir(orig_dir)
             dep_s = time.time() - t_dep
             self._timing["steps"].append({"step": i, "days": timesteps[i],
-                                          "rod_search_s": round(t_dep - t_step, 1),
+                                          "rod_search_s": round(t_dep - t_step, 1),   # step 0: with bos_reference
                                           "depletion_s": round(dep_s, 1),
                                           "rod_evaluations": pos.get("evaluations"),
                                           **self._depletion_detail(operator, t_init, dep_s)})
@@ -1251,7 +1305,8 @@ class CycleRunner:
             predicted_boec_keff=predicted,
             search_model="smeared" if self._smeared_search else "same",
             rod_insertion=[e["insertion"] for e in rod_log],
-            boec_search_keff=rod_log[0]["k_search"] if rod_log and rod_log[0]["step"] == 0 else None,
+            boec_search_keff=(rod_log[0].get("k_reference", rod_log[0]["k_search"])
+                              if rod_log and rod_log[0]["step"] == 0 else None),
             stuck_rod_k=stuck["k_stuck"] if stuck else None,
             stuck_rod_k_unc=stuck["k_stuck_sd"] if stuck else None,
             stuck_rod_margin_pcm=stuck["margin_pcm"] if stuck else None,
@@ -1357,7 +1412,7 @@ class CycleRunner:
         drivers = {mid for mid, e in in_core.items() if e.assembly_type in self._driver_types}
         gpu = cfg.search_backend == "gpu"
         prof = cfg.gpu_search_profile if gpu else cfg.shuffle_screen_profile
-        model = self._model(in_core, mats, prof, rods, smeared=self._smeared_search)
+        model = self._model(in_core, mats, prof, rods, smeared=self._smeared_search, seed_kind="shuffle_screen")
         owner = {}
         for m in model.geometry.get_all_materials().values():
             asm = re.sub(r"_z\d+$", "", m.name or "")
@@ -1386,7 +1441,7 @@ class CycleRunner:
                 print(f"  WARNING: GPU screen transport unavailable ({e}); running it on the CPU")
                 sp_path = None
                 model = self._model(in_core, mats, cfg.shuffle_screen_profile, rods,
-                                    smeared=self._smeared_search)
+                                    smeared=self._smeared_search, seed_kind="shuffle_screen")
                 model.tallies.append(tally)
         if sp_path is None:
             sp_path = model.run(cwd=str(workdir))
@@ -1630,11 +1685,39 @@ class CycleRunner:
         doc["pass_eol"] = bool(doc["margin_eol_pcm"] - 2.0 * doc["margin_sd_pcm"] >= doc["required_pcm"])
         return doc
 
+    @property
+    def _reference_wanted(self) -> bool:
+        cfg = self.cfg
+        return bool(cfg.gpu_first_active and self._smeared_search
+                    and cfg.search_backend == cfg.depletion_backend == "gpu")
+
+    def _bos_reference(self, in_core: dict, mats: dict, insertion: float, workdir: Path) -> dict:
+        """
+        Search-model k at the BOC bank position with the statistics of the cycle's first depletion
+        solve (gpu_first_active batches), on the same compositions.  boec_search_keff uses it, so the
+        pin/smeared bias (_search_bias) is known to ~20 pcm instead of the search's ~50.
+        """
+        cfg = self.cfg
+        prof = RUN_PROFILES[cfg.gpu_deplete_profile]
+        RUN_PROFILES["_bos_reference"] = {**prof, "batches": prof["inactive"] + cfg.gpu_first_active}
+        mats = Smearer(self._base_mats_dict).smear(
+            mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
+        saved = cfg.gpu_search_profile, self._search_kind
+        cfg.gpu_search_profile, self._search_kind = "_bos_reference", "bos_reference"
+        try:
+            k, s, _ = self._search_keff(in_core, mats, self._rods(insertion), workdir)
+        finally:
+            cfg.gpu_search_profile, self._search_kind = saved
+        shutil.rmtree(workdir, ignore_errors=True)
+        print(f"  BOC reference (search model, bank at {insertion:.3f}): k = {k:.5f} ± {s:.5f}")
+        return {"k_reference": k, "k_reference_unc": s}
+
     def _search_bias(self, state: CycleState) -> float:
         """
         Mean (pin-model BOEC k - smeared search k) over the last 3 cycles; 0 when
         searches run on the run's own model or no pair exists yet.  The pair is the
-        rod search's BOC k at the chosen bank position when the cycle has one (the
+        search model's BOC k at the chosen bank position when the cycle has one (its
+        reference solve, _bos_reference, else the rod search's accepted point; the
         pin BOEC k is then rods-in), else the previous reload search's prediction.
         """
         if not self._smeared_search:
@@ -1868,6 +1951,18 @@ if __name__ == "__main__":
                          "taking <= this share of its absorption and total rate (CRAM still depletes "
                          "them; 1e-4 benchmarked; run dir gets __trim<eps>) (default: the loadout's "
                          "fuel_cycle.gpu_trim_eps, else off)")
+    ap.add_argument("--gpu-trim-searches", action=argparse.BooleanOptionalAction, default=None,
+                    help="also trim the GPU search transports, with the nuclides the last depletion solve "
+                         "dropped (needs --gpu-trim-eps; default: the loadout's fuel_cycle.gpu_trim_searches, else off)")
+    ap.add_argument("--gpu-deplete-warm-inactive", type=int,
+                    help="inactive batches of warm-started GPU depletion solves (default: the loadout's "
+                         "fuel_cycle.gpu_deplete_warm_inactive, else --warm-inactive)")
+    ap.add_argument("--gpu-first-active", type=int,
+                    help="active batches of a cycle's first, cold-started GPU depletion solve (default: the "
+                         "loadout's fuel_cycle.gpu_first_active, else the profile's)")
+    ap.add_argument("--seed", type=int,
+                    help="base random seed; every transport derives its own, recorded in <run>/seeds.jsonl "
+                         "(default: the loadout's fuel_cycle.seed, else from the run directory's name)")
     ap.add_argument("--gpu-strict", action=argparse.BooleanOptionalAction, default=None,
                     help="no CPU fallback for any transport: wait for a GPU worker and resubmit failed "
                          "jobs (2 retries), else stop the run (default: the loadout's fuel_cycle.gpu_strict, else off)")
@@ -1916,6 +2011,9 @@ if __name__ == "__main__":
     trim_eps = float(trim_eps) if trim_eps else None
     if trim_eps and dep_backend != "gpu":
         ap.error("--gpu-trim-eps needs --depletion-backend gpu")
+    trim_searches = bool(pick(opts.gpu_trim_searches, "gpu_trim_searches", False))
+    if trim_searches and not trim_eps:
+        ap.error("--gpu-trim-searches needs --gpu-trim-eps (it reuses the depletion solves' lists)")
     flux_groups = pick(opts.flux_groups, "flux_groups", "ECCO-1968")
     direct_nucs = (opts.flux_direct_nuclides.split(",") if opts.flux_direct_nuclides
                    else mission.get("flux_direct_nuclides", []))
@@ -1978,6 +2076,10 @@ if __name__ == "__main__":
         gpu_deplete_profile=opts.gpu_deplete_profile,
         gpu_axial_profile=None if opts.gpu_axial_profile == "none" else opts.gpu_axial_profile,
         gpu_trim_eps=trim_eps,
+        gpu_trim_searches=trim_searches,
+        gpu_deplete_warm_inactive=pick(opts.gpu_deplete_warm_inactive, "gpu_deplete_warm_inactive", None),
+        gpu_first_active=pick(opts.gpu_first_active, "gpu_first_active", None),
+        seed=pick(opts.seed, "seed", None),
         gpu_strict=bool(pick(opts.gpu_strict, "gpu_strict", False)),
     )
     print(f"  mission: reload {cfg.reload_mode}, external feed {cfg.nfrc.external_feed}, "

@@ -87,3 +87,48 @@ def test_job_dir_removed_counts_transport(tmp_path):
     shutil.rmtree(job)
     c.poll([run], [])
     assert c.transports == {"gpu/solve": 1} and not c.logs
+
+
+def test_histories_split_by_phase(tmp_path):
+    run = tmp_path / "runs" / "r1"
+    job = _gpu_job(run, "a", "h1", 1000)
+    (job / "settings.xml").write_text("<particles>1000</particles><batches>5</batches><inactive>2</inactive>")
+    c = pe.HistoryCounter("h1", tmp_path / "state")
+    _append(job / "openmc.log", BATCH.format(1))
+    c.poll([run], [])
+    assert c.phases == {"gpu/solve/inactive": 1000}
+    _append(job / "openmc.log", "".join(BATCH.format(i) for i in (2, 3, 4)))     # straddles the boundary
+    c.poll([run], [])
+    c.save()
+    c = pe.HistoryCounter("h1", tmp_path / "state")
+    _append(job / "openmc.log", BATCH.format(5))
+    c.poll([run], [])
+    assert c.phases == {"gpu/solve/inactive": 2000, "gpu/solve/active": 3000}
+    assert sum(c.phases.values()) == c.totals["gpu/solve"]
+    m = pe.Metrics()
+    c.emit(m)
+    assert 'prism_histories_phase_total{host="h1",backend="gpu",kind="solve",phase="active"} 3000' in m.text()
+
+
+def test_old_state_without_inactive_and_cpu_rates(tmp_path):
+    run = tmp_path / "runs" / "r1"
+    ax = run / "cycle_000" / "gpu_deplete" / "axial_n001"
+    ax.mkdir(parents=True)
+    (ax / "settings.xml").write_text("<particles>100</particles><inactive>3</inactive>")
+    log = ax / "openmc.log"
+    log.write_text(BATCH.format(1) + BATCH.format(2))
+    (run / "run_config.json").write_text(json.dumps({"argv": ["x.json"]}))
+    jobs = [{"state": "running", "host": "h1", "argv": ["python", "-m", "fuel_cycle.cycle_runner", "x.json"]}]
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "h1.json").write_text(json.dumps(dict(totals={"cpu/axial": 200}, logs={str(log): dict(
+        batches=2, particles=100, key="cpu/axial", off=log.stat().st_size, card=None, done=False)})))
+    c = pe.HistoryCounter("h1", state)
+    _append(log, BATCH.format(3) + BATCH.format(4) + " Calculation Rate (inactive) = 2000 particles/second\n"
+            " Calculation Rate (active)   = 1000 particles/second\n")
+    c.poll([run], jobs)
+    assert c.totals == {"cpu/axial": 400}
+    assert c.phases == {"cpu/axial/inactive": 100, "cpu/axial/active": 100}
+    assert c.cpu_rate == {"r1": {"inactive": 2000.0, "active": 1000.0}}
+    c.poll([], jobs)                                    # run finished: its gauge goes
+    assert c.cpu_rate == {}

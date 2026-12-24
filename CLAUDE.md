@@ -189,12 +189,22 @@ Strict GPU mode (`--gpu-strict` or `fuel_cycle.gpu_strict`, 2026-12-21; `gpu_tra
 `PRISM_GPU_STRICT=1`): no transport ever falls back to the CPU. `submit` waits for a worker heartbeat (up to 12 h),
 resubmits a failed/timed-out job twice, then raises `GPUStrictError` (not a `GPUUnavailable`, so no caller catches it):
 the run stops and resumes with `jobq.py restart`. Physics unchanged, so the run dir name is too.
+Random seeds (2026-12-24; `fuel_cycle/seeds.py`, `--seed` or `fuel_cycle.seed`): every transport (searches, depletion, axial companions, stuck-rod,
+EOC margin, screens) draws a new seed from the run's base (default: hash of the run dir name) and logs it in `<run>/seeds.jsonl`; `run_config.json` has
+`seed_base`. Runs that already had depletion results keep OpenMC's default seed. `rod_worth`, `loading_search` and `vf_sweep` still use the default.
+Batch counts: `bench/batch_convergence.py` (warm start needs 3 inactive, cold 20; 121 pcm per 500k batch; at least 6 active, fewer than 4 gives no combined k).
+Campaign 2 depletion batches (off by default): `fuel_cycle.gpu_deplete_warm_inactive` 3 and `fuel_cycle.gpu_first_active` 65 (a cycle's cold first solve, ~15 pcm), or the flags of the same name.
+`gpu_first_active` also runs a search-model solve of the same size at the BOC rod position (`_bos_reference`; `k_reference` in `rod_program.json`),
+which becomes the cycle's `boec_search_keff`, i.e. the pin/smeared bias pair.
 Nuclide trimming (`--gpu-trim-eps 1e-4` or `fuel_cycle.gpu_trim_eps`, off by default; run dir `__trim1e-04`;
 `fuel_cycle/nuclide_trim.py`, 2026-12-20): each GPU depletion solve's transport input drops, per material, the trace
 nuclides that together take <= eps of its absorption and of its total rate, ranked with the previous solve's flux
 (`gpu_deplete/last_statepoint.h5` for a fresh operator; none = untrimmed). CRAM and the flux collapse keep every
 nuclide; the direct nuclides are never dropped. `bench/nuclide_trim.py` (pins+z5, cycle-2 EOC, one B60): 1e-4 keeps
 123 of 534 per material, 2.29x faster, k +16 +- 13 pcm, direct rates within ~0.1 %, XS read 40 -> 11 s.
+Search trimming (`--gpu-trim-searches` or `fuel_cycle.gpu_trim_searches`, 2026-12-24, off by default, needs a trim eps): the operator writes
+each solve's dropped nuclides to `cycle_NNN/gpu_deplete/trim_dropped.json` and `CycleRunner._trim_search` leaves them out of the GPU
+search transports (unlisted materials, new products and steel/sodium nuclides stay). Benchmark: `bench/gpu_batch_search.py`.
 Multi-host MPI (experimental, not in gpuq): `deploy/gpu_mpi.sh -l c2x1|c2x2|all4 WORKDIR` runs the fork over
 1, 2 or all 4 B60s (2 + 2 with compute1 over the 100G link; Hydra bootstrap `deploy/hydra_bootstrap.sh`).
 t1: 4 cards 2.75x one card, identical k and tallies.
@@ -262,7 +272,8 @@ its `~/gpuq.log`/`~/jobq.log` and journal; OpenMC batch lines and IDWarnings dro
 B60 sysfs/fdinfo metrics (the dashboard's readers), per-container memory/peak/CPU/IO from cgroup v2 (cAdvisor 0.52
 can't read Docker 29's image store), and `prism_histories_total{host,backend,kind}` counted from the batch lines of
 GPU solves (gpuq spool, owned by the claim's host) and CPU axial companions (owned by the jobq job whose argv matches
-`run_config.json`); `rate()` = particles per second, lifetime totals in `monitoring/state/<host>.json` (git-ignored).
+`run_config.json`); `prism_histories_phase_total{...,phase}` (2026-12-24) splits it into inactive/active batches; OpenMC's own speed per
+phase is `prism_gpu_openmc_rate_particles_per_second` (card) / `prism_cpu_openmc_rate_particles_per_second` (run); `rate()` = particles per second, lifetime totals in `monitoring/state/<host>.json` (git-ignored).
 `--cluster` (compute2 only) adds jobq/gpuq queues and each active run's cycle, transports, bank, k and stuck-rod
 margins. Compose containers have no `docker run` client, so jobq ignores them; the dashboard skips `prism-monitoring-*`.
 Dashboards are generated: edit `monitoring/build_dashboards.py`, run it (Grafana reloads within 30 s). All containers
@@ -276,10 +287,11 @@ JupyterLab (always on, port 8888): `deploy/prism-jupyter.service` runs `jupyter 
 `prism-openmc` image as you (repo at `/work`, XS/chain mounted, 4 threads, not NUMA-pinned). Token in
 `~/.config/prism-jupyter/env`; install steps in the unit file. The dashboard header links to it
 (`--jupyter-port 0` drops the link) and `jobs()`/`containers()` skip the `prism-jupyter` container, so
-jobq never counts it as a job. Notebooks (`notebooks/00_run_catalog` … `08_blanket_breeding`: catalog,
+jobq never counts it as a job. Notebooks (`notebooks/00_run_catalog` … `09_assembly_tracker`: catalog,
 timing and cost, cycle trajectories, GPU vs CPU, burnup/power hex maps, inventories, spectra, pin-level runs vs
-their smeared twins: search bias, axial zones and peaking; `08_blanket_breeding`: per-run blanket fissile gain, Pu grade, residence, axial) are plotly +
-ipywidgets over `analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`, `breeding`), reading run dirs directly. They are
+their smeared twins: search bias, axial zones and peaking; `08_blanket_breeding`: per-run blanket fissile gain, Pu grade, residence, axial;
+`09_assembly_tracker`: one assembly's slots, power, burnup, isotopes, axial zones, cooling time to 5 kW) are plotly +
+ipywidgets over `analysis/` (`runs`, `timing`, `compare`, `maps`, `style`, `pins`, `breeding`, `tracker`), reading run dirs directly. They are
 generated by `notebooks/_build.py` (edit there; `--execute` smoke-tests them), outputs cleared.
 
 Job queue (host Python, stdlib only): starts queued `run_openmc.sh` jobs on free NUMA nodes. Since 2026-12-21 a node

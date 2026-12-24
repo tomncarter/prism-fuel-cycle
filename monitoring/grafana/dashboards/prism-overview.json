@@ -599,7 +599,7 @@
   },
   {
    "type": "row",
-   "title": "Hosts",
+   "title": "Inactive and active batches",
    "collapsed": false,
    "panels": [],
    "gridPos": {
@@ -611,6 +611,381 @@
    "id": 13
   },
   {
+   "type": "stat",
+   "title": "GPU inactive / s",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 20,
+    "w": 6,
+    "h": 4
+   },
+   "id": 14,
+   "targets": [
+    {
+     "expr": "sum(rate(prism_histories_phase_total{backend=\"gpu\",phase=\"inactive\"}[5m]))",
+     "legendFormat": "",
+     "instant": false,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "text"
+     },
+     "decimals": 2
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "graphMode": "area",
+    "colorMode": "value",
+    "textMode": "auto",
+    "justifyMode": "center"
+   },
+   "description": "Histories of this phase finished per second of wall time, all hosts, 5 min rate. Inactive batches only converge the fission source; tallies use the active ones."
+  },
+  {
+   "type": "stat",
+   "title": "GPU active / s",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 6,
+    "y": 20,
+    "w": 6,
+    "h": 4
+   },
+   "id": 15,
+   "targets": [
+    {
+     "expr": "sum(rate(prism_histories_phase_total{backend=\"gpu\",phase=\"active\"}[5m]))",
+     "legendFormat": "",
+     "instant": false,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "purple"
+     },
+     "decimals": 2
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "graphMode": "area",
+    "colorMode": "value",
+    "textMode": "auto",
+    "justifyMode": "center"
+   },
+   "description": "Histories of this phase finished per second of wall time, all hosts, 5 min rate. Inactive batches only converge the fission source; tallies use the active ones."
+  },
+  {
+   "type": "stat",
+   "title": "CPU inactive / s",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 20,
+    "w": 6,
+    "h": 4
+   },
+   "id": 16,
+   "targets": [
+    {
+     "expr": "sum(rate(prism_histories_phase_total{backend=\"cpu\",phase=\"inactive\"}[5m]))",
+     "legendFormat": "",
+     "instant": false,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "text"
+     },
+     "decimals": 2
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "graphMode": "area",
+    "colorMode": "value",
+    "textMode": "auto",
+    "justifyMode": "center"
+   },
+   "description": "Histories of this phase finished per second of wall time, all hosts, 5 min rate. Inactive batches only converge the fission source; tallies use the active ones."
+  },
+  {
+   "type": "stat",
+   "title": "CPU active / s",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 18,
+    "y": 20,
+    "w": 6,
+    "h": 4
+   },
+   "id": 17,
+   "targets": [
+    {
+     "expr": "sum(rate(prism_histories_phase_total{backend=\"cpu\",phase=\"active\"}[5m]))",
+     "legendFormat": "",
+     "instant": false,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "green"
+     },
+     "decimals": 2
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "graphMode": "area",
+    "colorMode": "value",
+    "textMode": "auto",
+    "justifyMode": "center"
+   },
+   "description": "Histories of this phase finished per second of wall time, all hosts, 5 min rate. Inactive batches only converge the fission source; tallies use the active ones."
+  },
+  {
+   "type": "timeseries",
+   "title": "Particles per second by phase",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 24,
+    "w": 8,
+    "h": 8
+   },
+   "id": 18,
+   "targets": [
+    {
+     "expr": "sum by (backend, phase) (rate(prism_histories_phase_total[5m]))",
+     "legendFormat": "{{backend}} {{phase}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 25,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "normal"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "description": "Wall-clock throughput: how the work divides between phases."
+  },
+  {
+   "type": "timeseries",
+   "title": "GPU speed in each phase (last solve)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 24,
+    "w": 8,
+    "h": 8
+   },
+   "id": 19,
+   "targets": [
+    {
+     "expr": "prism_gpu_openmc_rate_particles_per_second",
+     "legendFormat": "{{host}} {{card}} {{phase}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "none"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "description": "OpenMC's own calculation rate while in that phase, per card; excludes startup and data loading."
+  },
+  {
+   "type": "timeseries",
+   "title": "CPU speed in each phase (last companion)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 24,
+    "w": 8,
+    "h": 8
+   },
+   "id": 20,
+   "targets": [
+    {
+     "expr": "prism_cpu_openmc_rate_particles_per_second",
+     "legendFormat": "{{host}} {{run}} {{phase}}",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "custom": {
+      "lineWidth": 1,
+      "fillOpacity": 8,
+      "showPoints": "never",
+      "stacking": {
+       "mode": "none"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "transformations": [
+    {
+     "id": "renameByRegex",
+     "options": {
+      "regex": "(\\S+) prism_(.*)_k103_rods__\\S* (\\w+)",
+      "renamePattern": "$1 $2 $3"
+     }
+    }
+   ],
+   "description": "OpenMC's own calculation rate while in that phase, per run's CPU axial companion."
+  },
+  {
+   "type": "row",
+   "title": "Hosts",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "x": 0,
+    "y": 32,
+    "w": 24,
+    "h": 1
+   },
+   "id": 21
+  },
+  {
    "type": "timeseries",
    "title": "GPU busy",
    "datasource": {
@@ -619,11 +994,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 20,
+    "y": 33,
     "w": 8,
     "h": 8
    },
-   "id": 14,
+   "id": 22,
    "targets": [
     {
      "expr": "prism_gpu_busy_ratio",
@@ -669,11 +1044,11 @@
    },
    "gridPos": {
     "x": 8,
-    "y": 20,
+    "y": 33,
     "w": 8,
     "h": 8
    },
-   "id": 15,
+   "id": 23,
    "targets": [
     {
      "expr": "1 - avg by (host) (rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))",
@@ -721,11 +1096,11 @@
    },
    "gridPos": {
     "x": 16,
-    "y": 20,
+    "y": 33,
     "w": 8,
     "h": 8
    },
-   "id": 16,
+   "id": 24,
    "targets": [
     {
      "expr": "node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes",
@@ -770,11 +1145,11 @@
    "panels": [],
    "gridPos": {
     "x": 0,
-    "y": 28,
+    "y": 41,
     "w": 24,
     "h": 1
    },
-   "id": 17
+   "id": 25
   },
   {
    "type": "table",
@@ -785,11 +1160,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 29,
+    "y": 42,
     "w": 24,
     "h": 9
    },
-   "id": 18,
+   "id": 26,
    "targets": [
     {
      "expr": "prism_run_cycle",

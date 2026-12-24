@@ -267,10 +267,16 @@ def logs() -> Board:
          w=24, h=6, ds=LOKI, stack=True)
     b.panels[-1]["targets"][0]["datasource"] = LOKI
     b.ts("Suppressed known-harmless warnings (per 5 min)",
-         ('sum by (warning, nuclide) (increase(prism_log_suppressed_total[5m]))', "{{warning}} {{nuclide}}"),
-         w=24, h=6, stack=True,
-         description="Dropped before Loki by Alloy: CRAM negative densities (~1e-21 atom/b-cm) and ENDF URR "
-                     "probability-table warnings. A jump in magnitude would show up as a rate change here.")
+         ('sum by (warning, nuclide) (increase(prism_log_suppressed_total{warning!="xs_reading"}[5m]))',
+          "{{warning}} {{nuclide}}"), w=12, h=6, stack=True,
+         description="Dropped before Loki by Alloy: CRAM negative densities (~1e-21 atom/b-cm), ENDF URR "
+                     "probability-table warnings and UFloat std_dev==0 (placeholder k at the end of a rod "
+                     "step). A jump in magnitude would show up as a rate change here.")
+    b.ts("Suppressed cross-section reading lines (per 5 min)",
+         ('sum by (log) (increase(prism_log_suppressed_total{warning="xs_reading"}[5m]))', "{{log}}"),
+         w=12, h=6, stack=True,
+         description="OpenMC's per-nuclide 'Reading X from X.h5' lines, dropped before Loki by Alloy. "
+                     "Bursts mark operator starts.")
     b.logs("Run and service logs (logs/*.log)", '{source="repo", log=~"$log"} |= "$search"', h=16)
     b.logs("Errors, warnings and strict-GPU events",
            '{source=~"repo|home|journal"} |~ "(?i)(traceback|error|GPUStrictError|fallback|failed|WARNING)" '

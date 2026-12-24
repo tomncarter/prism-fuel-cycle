@@ -9,9 +9,26 @@ loki.write "loki" {
 // OpenMC batch lines and IDWarning noise carry nothing the metrics don't already have.
 // Known-harmless warnings are counted (prism_log_suppressed_total{warning,nuclide}, scraped from Alloy
 // :12345) and dropped: CRAM's ~1e-21 atom/b-cm negative densities (Bi209/Po209/Po210/Pb206, printed by
-// openmc.deplete below -1e-21; most negative seen -1.1e-20) and ENDF URR probability-table warnings.
+// openmc.deplete below -1e-21; most negative seen -1.1e-20), ENDF URR probability-table warnings, and the
+// zero-uncertainty UFloat warning (OpenMC's 0 +- 0 placeholder k when a rod step ends without a transport; two
+// lines per warning, only the first is counted).  The per-nuclide "Reading X from X.h5" lines (~88 % of the job
+// logs) are counted the same way as warning="xs_reading", without a nuclide label (~500 nuclides per log).
 loki.process "clean" {
   stage.drop { expression = "^\\s+\\d+/\\d+\\s+[\\d.]+" }
+  stage.match {
+    selector = "{source=~\".+\"} |~ \"^\\\\s*Reading \\\\S+ from /\\\\S+\\\\.h5\\\\s*$\""
+    stage.static_labels { values = { warning = "xs_reading" } }
+    stage.metrics {
+      metric.counter {
+        name        = "suppressed_total"
+        prefix      = "prism_log_"
+        description = "Known-harmless log lines dropped before Loki"
+        match_all   = true
+        action      = "inc"
+      }
+    }
+  }
+  stage.drop { expression = "^\\s*Reading \\S+ from /\\S+\\.h5\\s*$" }
   stage.match {
     selector = "{source=~\".+\"} |~ \"in material ?\\\\S+ is negative \\\\(density\""
     stage.regex { expression = "nuclide (?P<nuclide>\\S+) in material" }
@@ -42,8 +59,22 @@ loki.process "clean" {
       }
     }
   }
+  stage.match {
+    selector = "{source=~\".+\"} |= \"UserWarning: Using UFloat objects with std_dev==0\""
+    stage.static_labels { values = { warning = "ufloat_zero_std" } }
+    stage.metrics {
+      metric.counter {
+        name        = "suppressed_total"
+        prefix      = "prism_log_"
+        description = "Known-harmless log lines dropped before Loki"
+        match_all   = true
+        action      = "inc"
+      }
+    }
+  }
   stage.drop { expression = "is negative \\(density = " }
   stage.drop { expression = "Negative value\\(s\\) found on probability table" }
+  stage.drop { expression = "Using UFloat objects with std_dev==0" }
   stage.drop { expression = "IDWarning" }
   stage.drop { expression = "^\\s*$" }
   forward_to = [loki.write.loki.receiver]

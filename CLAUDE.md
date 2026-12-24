@@ -256,8 +256,8 @@ Monitoring (2026-12-22; `monitoring/`, `deploy/prism-monitoring.service`, a user
 `~/.config/prism-monitoring/env` picks the role): compute2 runs Prometheus :9090 (400 d), Loki :3100 (90 d) and
 Grafana :3000 (anonymous read-only, admin password in the env file; the status dashboard header links to it); every
 host runs node_exporter :9100, Alloy (logs → Loki: compute2 ships the repo's `logs/*.log` and its journal, compute1
-its `~/gpuq.log`/`~/jobq.log` and journal; OpenMC batch lines and IDWarnings dropped; CRAM negative-density
-(~1e-21) and URR probability-table warnings counted as `prism_log_suppressed_total{warning,nuclide}` and dropped) and
+its `~/gpuq.log`/`~/jobq.log` and journal; OpenMC batch lines and IDWarnings dropped; per-nuclide cross-section "Reading ..." lines counted as `warning="xs_reading"` and dropped; CRAM negative-density
+(~1e-21), URR probability-table and UFloat `std_dev==0` (`ufloat_zero_std`: placeholder k closing a rod step) warnings counted as `prism_log_suppressed_total{warning,nuclide}` and dropped) and
 `monitoring/prism_exporter.py` :9101 (stdlib, in the `prism-openmc` image as root with host PID/cgroup namespaces):
 B60 sysfs/fdinfo metrics (the dashboard's readers), per-container memory/peak/CPU/IO from cgroup v2 (cAdvisor 0.52
 can't read Docker 29's image store), and `prism_histories_total{host,backend,kind}` counted from the batch lines of

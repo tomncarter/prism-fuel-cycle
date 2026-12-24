@@ -317,3 +317,5 @@ waiting for a card.
    core, one untrimmed B60 is *projected* to be about 3× faster than such a CPU run.
 6. **Explain Np237 (+1.3%).** The CPU hybrid run shows the same excess, so it comes from hybrid mode and not the GPU.
    GPU and CPU (n,2n) rates agree within 0.04 ± 0.2% at 10⁸ histories (`bench/n2n_check.py`).
+7. **Tally axial power on the GPU.** Splitting each axial zone into thinner cells would let a cell tally replace the CPU
+   companion run. Untested; see "Possible future experiments" in `CAMPAIGN2_PLAN.md`.

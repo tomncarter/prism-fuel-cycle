@@ -91,6 +91,37 @@ reaches its design length with bank to spare; per alloy, both roughly do.
 - If a fixed enrichment can't sustain a useful cycle, does the enrichment or the cycle length give way?
 - Keep a burner (CR < 1) case as a separate EG23 benchmark against Triplett's UNF core, or drop it?
 
+## Possible future experiments (not scheduled, 2026-12-24)
+
+Neither is needed for the campaign 2 launch, and nothing is built. Both change the geometry, so use new run dirs and don't
+apply them to a run in progress.
+
+**A. Fine axial power from the GPU solve, replacing the CPU axial companion.**
+
+- *Change:* split each axial zone's interior cell (`UniverseFactory._fuel_assy`) into 4, giving 20 cells of ~5 cm per
+  assembly that keep the zone's bundle and material, so depletion is unchanged. Tally `kappa-fission` with a `CellFilter`
+  on them (192 assemblies × 20 = 3,840 bins in the breeder). The fork's `CellFilter` checks every coordinate level.
+- *Why not `DistribcellFilter`:* slugs are z-infinite and cut only by the zone cells, so its instances are pins, not axial
+  segments. It also takes one cell per filter.
+- *Gain:* no companion (~12–14 min of background CPU per step) and 5M active histories instead of 2.5M: median error per
+  bin about 1.9 % (scaled) against 2.6 % (breeder cycle 4, step 3). Little wall time, since the GPU rarely waits for it.
+- *Test:* one pin-level GPU solve with the split against the same core without it and its companion. Compare k, the
+  axial shapes and seconds per solve (extra surface crossings).
+- *Then:* teach `plot_axial_power.py`, `power_burnup.py` and `postprocess.py` the cell tally; keep reading old runs.
+
+**B. Specific test pins.**
+
+- *Idea:* pick a few pins in chosen assemblies (e.g. centre, edge and corner of the hottest driver) and follow each one.
+  Today every pin in an assembly zone shares one material, so pin-to-pin power and burnup differences aren't resolved.
+- *Power only:* a `DistribcellFilter` on the assembly's slug cells gives every pin's power with no geometry change, one
+  tally per zone. The fork has the filter, but we haven't tested it.
+- *Burnup too:* give each test pin its own universe and depletable material per axial zone in `_pin_bundle`, with its own
+  volume, and take that volume off the rest of the bundle. Each pin adds 5 materials to about 960, so a few cost little.
+  The reload, shuffle and mass-balance code must still count them as part of their assembly.
+- *To decide:* which pins and assemblies, and whether test pins only track the normal fuel or may carry a different
+  composition (lead test pins).
+- *Statistics:* one pin in a 271-pin bundle gets far fewer scores than its assembly, so check the error before trusting it.
+
 ## Cost
 
 Campaign 1 took about 6–7 h per 365-day cycle and 9–11 h per 700–790-day cycle with five to seven missions sharing the

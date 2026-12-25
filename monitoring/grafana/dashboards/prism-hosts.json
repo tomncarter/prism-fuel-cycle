@@ -517,8 +517,8 @@
    }
   },
   {
-   "type": "timeseries",
-   "title": "Exporter collect time",
+   "type": "stat",
+   "title": "Last NAS backup",
    "datasource": {
     "type": "prometheus",
     "uid": "prom"
@@ -526,10 +526,131 @@
    "gridPos": {
     "x": 12,
     "y": 32,
-    "w": 12,
+    "w": 6,
     "h": 8
    },
    "id": 10,
+   "targets": [
+    {
+     "expr": "prism_backup_timestamp_seconds * 1000",
+     "legendFormat": "",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "dateTimeFromNow",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "text"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "graphMode": "none",
+    "colorMode": "value",
+    "textMode": "auto",
+    "justifyMode": "center"
+   },
+   "description": "Nightly at 03:00 (prism-backup.timer)"
+  },
+  {
+   "type": "stat",
+   "title": "NAS backup result",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 18,
+    "y": 32,
+    "w": 6,
+    "h": 8
+   },
+   "id": 11,
+   "targets": [
+    {
+     "expr": "prism_backup_ok",
+     "legendFormat": "",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "failed"
+        },
+        "1": {
+         "text": "ok"
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "graphMode": "none",
+    "colorMode": "value",
+    "textMode": "auto",
+    "justifyMode": "center"
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Exporter collect time",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 40,
+    "w": 12,
+    "h": 8
+   },
+   "id": 12,
    "targets": [
     {
      "expr": "prism_exporter_scrape_seconds",

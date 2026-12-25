@@ -104,6 +104,260 @@ SHORT_RATE = [{"id": "renameByRegex", "options": {"regex": r"(\S+) prism_(.*)_k1
                                                   "renamePattern": "$1 $2 $3"}}]
 
 
+STATE_COLORS = {"running": "green", "queued": "blue", "waiting": "orange", "held": "yellow", "done": "text",
+                "failed": "red", "cancelled": "semi-dark-orange"}
+
+
+def _instant(expr: str) -> dict:
+    return {"expr": expr, "format": "table", "instant": True}
+
+
+def _col(name: str, width: int | None = None, **props) -> dict:
+    """Column override; props use fieldConfig names with __ for dots (custom__cellOptions)."""
+    pr = [{"id": k.replace("__", "."), "value": v} for k, v in props.items()]
+    if width:
+        pr.append({"id": "custom.width", "value": width})
+    return {"matcher": {"id": "byName", "options": name}, "properties": pr}
+
+
+def _state_col(width: int = 90) -> dict:
+    return _col("state", width, custom__cellOptions={"type": "color-text"},
+                mappings=[{"type": "value", "options": {k: {"color": c, "index": i, "text": k}
+                                                         for i, (k, c) in enumerate(STATE_COLORS.items())}}])
+
+
+def _progress_col(width: int = 170) -> dict:
+    return _col("progress", width, unit="percentunit", min=0, max=1, decimals=0,
+                custom__cellOptions={"type": "gauge", "mode": "basic", "valueDisplayMode": "text"},
+                color={"mode": "fixed", "fixedColor": "green"})
+
+
+TEST_COLUMNS = {"T1.1": "BOC k", "T1.2": "length", "T1.4": "CR", "T2.1": "burnup",
+                "T2.2": "peak", "T3.6": "rod", "T5.1": "k σ", "T7.1": "equil.", "T7.4": "k max"}
+TEST_NOTE = ("T1.1 BOEC k within ±200 pcm of its target · T1.2 every cycle reaches its length (k at each step ±200 pcm, "
+             "bank-out EOC k ≥ 1.002 at 2σ) · T1.4 CR within ±5% of Triplett · T2.1 average discharge burnup "
+             "±5 MWd/kg · T2.2 peak ≤ 1.05× Triplett · T3.6 stuck-rod shutdown margin ≥ 1000 pcm at 2σ, every cycle · "
+             "T5.1 BOEC σ ≤ 15 pcm · T7.1 equilibrium over 3 cycles · T7.4 no BOEC k above k_max. n/a: no published "
+             "target or no movable bank.")
+
+
+def _verdict_col(name: str, width: int = 95, words=("fail", "pass", "pending", "n/a")) -> dict:
+    colors = ("red", "green", "yellow", "text")
+    return _col(name, width, custom__cellOptions={"type": "color-text"},
+                mappings=[{"type": "value", "options": {str(i): {"text": w, "color": c, "index": i}
+                                                         for i, (w, c) in enumerate(zip(words, colors))}}])
+
+
+def _matrix(expr: str, row: str, col: str) -> tuple[list[dict], list[dict]]:
+    """(target, transformations): a table with one numeric row per `row` label and a column per `col` label."""
+    key = f"{row}\\{col}"             # the name groupingToMatrix gives its first column
+    return [_instant(expr)], [
+        {"id": "groupingToMatrix", "options": {"columnField": col, "rowField": row, "valueField": "Value"}},
+        {"id": "convertFieldType", "options": {"conversions": [{"targetField": key, "destinationType": "number"}]}},
+        {"id": "sortBy", "options": {"sort": [{"field": key, "desc": False}]}},
+        {"id": "organize", "options": {"renameByName": {key: row}}}]
+
+
+def trend(b: Board, title: str, expr: str, row: str, col: str, names: dict[str, str] | None = None, w: int = 12,
+          h: int = 8, unit: str | None = None, decimals: int | None = None, description: str = "") -> None:
+    """Line chart over a number (cycle, day) instead of time.  Fields ending in _target are dashed lines."""
+    targets, tr = _matrix(expr, row, col)
+    over = [_col(row, unit="none", decimals=0)]
+    for f, label in (names or {}).items():
+        pr = {"displayName": label}
+        if f.endswith("target"):
+            pr.update(custom__lineStyle={"fill": "dash", "dash": [8, 6]}, custom__showPoints="never",
+                      color={"mode": "fixed", "fixedColor": "text"})
+        over.append(_col(f, **pr))
+    d = {"custom": {"lineWidth": 2, "showPoints": "always", "pointSize": 6, "spanNulls": True, "axisLabel": ""}}
+    if decimals is not None:
+        d["decimals"] = decimals
+    b.panel("trend", title, targets, w, h, unit, defaults=d, overrides=over, transformations=tr, description=description,
+            options={"xField": row, "legend": {"displayMode": "list", "placement": "bottom"},
+                     "tooltip": {"mode": "multi", "sort": "none"}})
+
+
+def runs() -> Board:
+    b = Board("prism-runs", "PRISM runs and tests", refresh="1m")
+    b.var("mission", "label_values(prism_run_info, mission)")
+    newest = 'query_result(sort_desc({}))'.format
+    b.var("run", newest("prism_run_last_write_timestamp_seconds"), multi=False, include_all=False)
+    b.vars[-1].update(regex='/run="([^"]+)"/', sort=0)          # newest first, so it is the default
+    b.var("check", newest("prism_check_last_write_timestamp_seconds * on (check) group_left () "
+                          'prism_check_info{state="done"}'), label="loading checks", include_all=False)
+    b.vars[-1].update(regex='/check="([^"]+)"/', sort=0)
+
+    by_run = "max by (run) ({})".format
+    letters = [chr(ord("B") + i) for i in range(len(TEST_COLUMNS))]
+    heads = {f"Value #{x}": f"{t} {n}" for x, (t, n) in zip(letters, TEST_COLUMNS.items())}
+    last = [chr(ord("B") + len(TEST_COLUMNS) + i) for i in range(3)]
+    sel = "* on (run) group_left () max by (run) (prism_run_info{mission=~\"$mission\"})"
+    _table(b, "Cycle runs", [
+        'max by (run, mission, status, variant) (prism_run_info{mission=~"$mission"})',
+        *[by_run(f'prism_run_test{{mission=~"$mission",test="{t}"}}') for t in TEST_COLUMNS],
+        by_run(f"prism_run_cycles_done {sel}"), by_run(f"prism_run_cycles_target {sel}"),
+        by_run(f"prism_run_last_write_timestamp_seconds {sel}") + " * 1000",
+    ], {"run": "run", "mission": "mission", "status": "status", f"Value #{last[0]}": "cycles", f"Value #{last[1]}": "of",
+        **heads, "variant": "variant", f"Value #{last[2]}": "last write"},
+        sort=f"Value #{last[2]}", desc=True, h=12, description="Click a run to show it below. " + TEST_NOTE, overrides=[
+            _col("run", 330, links=[{"title": "Show this run below", "url": "/d/prism-runs?var-run=${__value.raw:percentencode}"
+                                     "&${mission:queryparam}&${check:queryparam}"}]),
+            _col("mission", 105), _col("status", 95, custom__cellOptions={"type": "color-text"}, mappings=[
+                {"type": "value", "options": {k: {"text": k, "color": c, "index": i} for i, (k, c) in enumerate(
+                    (("running", "green"), ("equilibrium", "green"), ("complete", "text"), ("stopped", "orange")))}}]),
+            _col("cycles", 60), _col("of", 45), *[_verdict_col(n, 100) for n in heads.values()],
+            _col("variant", 200), _col("last write", 115, unit="dateTimeFromNow")])
+
+    b.row("Selected run: $run")
+    r = 'run="$run"'
+    _table(b, "Tests", [f"max by (test, detail) (prism_run_test{{{r}}})"],
+           {"test": "test", "Value": "result", "detail": "detail"}, sort="test", w=24, h=12, description=TEST_NOTE,
+           overrides=[_col("test", 70), _verdict_col("result", 90), _col("detail", custom__cellOptions={
+               "type": "auto", "wrapText": True})])
+
+    def rec(fields: str) -> str:
+        return f'max by (cycle, field) (prism_run_record{{{r},field=~"{fields}"}})'
+
+    trend(b, "k by cycle", rec("boec_keff|eoec_keff|eoc_bank_out_k|k_target"), "cycle", "field", {
+        "boec_keff": "BOEC", "eoec_keff": "EOEC", "eoc_bank_out_k": "EOC, bank out", "k_target": "target"}, decimals=4)
+    trend(b, "Conversion ratio", rec("conversion_ratio|cr_target"), "cycle", "field", {
+        "conversion_ratio": "CR", "cr_target": "Triplett"}, decimals=3)
+    trend(b, "Control bank insertion (rod-programme runs)", rec("bank_insertion_.*"), "cycle", "field", {
+        "bank_insertion_boc": "first step", "bank_insertion_eoc": "last step"}, unit="percentunit",
+        description="Fraction of the active height. Empty for runs without the rod programme.")
+    trend(b, "Discharge burnup (MWd/kg HM)", rec("burnup_.*"), "cycle", "field", {
+        "burnup_avg": "average", "burnup_peak": "peak", "burnup_avg_target": "Triplett average"}, decimals=1,
+        description="Needs the run's burnup table (written when a run ends and by the 06:00 post-processing).")
+    trend(b, "Stuck-rod shutdown margin, pcm (rod-programme runs)", rec("stuck_rod_margin_.*"), "cycle", "field", {
+        "stuck_rod_margin_pcm": "fresh absorber", "stuck_rod_margin_eol_pcm": "end of absorber life"}, decimals=0,
+        description="T3.6 needs 1000 pcm. The end-of-life line is reported only.")
+    trend(b, "Reload scale", rec("reload_scale"), "cycle", "field", {"reload_scale": "reload / startup fissile"}, decimals=3)
+    targets, tr = _matrix(rec("boec_keff|boec_keff_unc|eoec_keff|conversion_ratio|tru_mass_kg|external_tru_kg|"
+                              "enriched_u_kg|reload_scale|cycle_days"), "cycle", "field")
+    b.panel("table", "Cycles", targets, w=24, h=9, transformations=tr, options={"showHeader": True, "cellHeight": "sm"},
+            defaults={"noValue": "–"}, overrides=[
+                _col("cycle", 70, decimals=0), _col("boec_keff", displayName="BOEC k", decimals=5),
+                _col("boec_keff_unc", displayName="BOEC σ", decimals=5), _col("eoec_keff", displayName="EOEC k", decimals=5),
+                _col("conversion_ratio", displayName="CR", decimals=3),
+                _col("tru_mass_kg", displayName="in-core TRU (kg)", decimals=0),
+                _col("external_tru_kg", displayName="external TRU (kg)", decimals=0),
+                _col("enriched_u_kg", displayName="enriched U (kg)", decimals=0),
+                _col("reload_scale", displayName="reload scale", decimals=4), _col("cycle_days", displayName="days", decimals=0)])
+
+    b.row("Startup-core loading checks")
+
+    def val(field: str) -> str:
+        return f'max by (check) (prism_check_value{{field="{field}"}})'
+
+    _table(b, "Loading checks", [
+        "max by (check, state, fuel) (prism_check_info)", val("k_boc_out"), val("bank_worth_pcm"), val("max_days_at_limit"),
+        val("stuck_rod_margin_pcm"), val("stuck_rod_margin_eol_pcm"),
+        "max by (check) (prism_check_last_write_timestamp_seconds) * 1000",
+    ], {"check": "check", "state": "state", "fuel": "fuel", "Value #B": "BOC k, bank out", "Value #C": "bank worth (pcm)",
+        "Value #D": "longest cycle (d)", "Value #E": "stuck-rod margin (pcm)", "Value #F": "margin at EOL (pcm)",
+        "Value #G": "last write"}, sort="Value #G", desc=True, h=10, overrides=[
+            _col("check", 360), _state_col(), _col("BOC k, bank out", decimals=5), _col("bank worth (pcm)", decimals=0),
+            _col("longest cycle (d)", decimals=0),
+            *[_col(c, decimals=0, custom__cellOptions={"type": "color-text"}, color={"mode": "thresholds"},
+                   thresholds={"mode": "absolute", "steps": [{"color": "red", "value": None},
+                                                             {"color": "green", "value": 1000}]})
+              for c in ("stuck-rod margin (pcm)", "margin at EOL (pcm)")],
+            _col("last write", 130, unit="dateTimeFromNow")],
+        description="Every startup core checked with fuel_cycle.loading_check. Longest cycle: the last day the bank-out "
+                    "core still has k ≥ 1.002. Stuck-rod margins are colored against the 1000 pcm needed.")
+    trend(b, "Bank-out k over the first cycle", 'max by (check, day) (prism_check_k{check=~"$check"})', "day", "check",
+          w=10, h=10, decimals=4, description="The loading checks picked at the top. Appears when a check finishes.")
+
+    def length(field: str) -> str:
+        return f'max by (check, days) (prism_check_length{{check=~"$check",field="{field}"}})'
+
+    yes = ("no", "yes")
+    _table(b, "Selected checks by cycle length", [length(f) for f in (
+        "k_eoc", "swing_pcm", "k_boc_needed", "eoc_ok", "bank_can_hold", "stuck_rod_ok", "within_k_max")],
+        {"check": "check", "days": "days", "Value #A": "EOC k", "Value #B": "swing (pcm)", "Value #C": "BOC k needed",
+         "Value #D": "EOC", "Value #E": "bank holds", "Value #F": "stuck rod", "Value #G": "under k max"},
+        sort="check", w=14, h=10, overrides=[
+            _col("days", 60), _col("EOC k", 75, decimals=4), _col("swing (pcm)", 105, decimals=0),
+            _col("BOC k needed", 125, decimals=4), *[_verdict_col(c, 105, yes) for c in (
+                "EOC", "bank holds", "stuck rod", "under k max")]],
+        description="Whether the core reaches each cycle length, and whether the bank can hold the excess k it needs.")
+    return b
+
+
+def _table(b: Board, title: str, queries: list[str], columns: dict[str, str], sort: str, desc: bool = False,
+           w: int = 24, h: int = 9, overrides=None, description: str = "") -> None:
+    """Instant queries merged on their shared labels.  columns: field -> header, in display order."""
+    b.panel("table", title, [_instant(q) for q in queries], w=w, h=h, description=description, overrides=overrides,
+            transformations=[
+                {"id": "merge", "options": {}},
+                {"id": "sortBy", "options": {"sort": [{"field": sort, "desc": desc}]}},
+                {"id": "filterFieldsByName", "options": {"include": {"names": list(columns)}}},
+                {"id": "organize", "options": {"indexByName": {c: i for i, c in enumerate(columns)},
+                                               "renameByName": {k: v for k, v in columns.items() if k != v}}}],
+            options={"showHeader": True, "cellHeight": "sm"}, defaults={"noValue": "–"})
+
+
+def job_table(b: Board, h: int = 9) -> None:
+    by_id = "max by (id) ({})".format
+    _table(b, "Job queue", [
+        "max by (id, name, state, where, backend, status, basis) (prism_jobq_job_info)",
+        by_id("prism_jobq_job_position"), by_id("prism_jobq_job_progress_ratio"), by_id("prism_jobq_job_work_done"),
+        by_id("prism_jobq_job_work_total"), by_id("prism_jobq_job_elapsed_seconds"),
+        by_id("prism_jobq_job_start_in_seconds"), by_id("prism_jobq_job_left_seconds"),
+        by_id("prism_jobq_job_finish_timestamp_seconds") + " * 1000",
+    ], {"id": "id", "name": "job", "state": "state", "status": "status", "where": "node", "backend": "on",
+        "Value #C": "progress", "Value #D": "done", "Value #E": "of", "Value #F": "running for",
+        "Value #G": "starts in", "Value #H": "time left", "Value #I": "finishes", "basis": "estimate from"},
+        sort="Value #B", h=h, overrides=[
+            _col("id", 55), _state_col(), _col("node", 110), _col("on", 55), _progress_col(),
+            _col("done", 65, decimals=0), _col("of", 55, decimals=0),
+            *[_col(c, 105, unit="dthms") for c in ("running for", "starts in", "time left")],
+            _col("finishes", 190, unit="dateTimeAsLocal"), _col("estimate from", 150)],
+        description="Running jobs, then queued ones in the order they should start. Time left counts from now to the "
+                    "job's end, so for a queued job it includes the wait. Estimates scale the work left (GPU solves or "
+                    "depletion steps) by this job's own recent pace, or by similar finished jobs until it has one; "
+                    "a dash means there is nothing to base one on. The pace changes with how many jobs share the cards.")
+
+
+def queue() -> Board:
+    b = Board("prism-queue", "PRISM queue", refresh="10s", time_from="now-24h")
+    b.stat("Running", 'prism_jobq_jobs{state="running"}', w=3, color="green", graph=False)
+    b.stat("Queued", 'prism_jobq_jobs{state="queued"}', w=3, color="blue", graph=False)
+    b.stat("Held", 'prism_jobq_jobs{state="held"}', w=3, color="yellow", graph=False)
+    b.stat("Queue empty in", "prism_jobq_queue_left_seconds", unit="dtdurations", w=5, color="orange", decimals=0,
+           graph=False, defaults={"noValue": "unknown"},
+           description="Longest estimated time left of any running or queued job (held jobs left out). "
+                       "Unknown while any of them has no estimate.")
+    b.stat("Jobs without estimate", "prism_jobq_jobs_without_estimate", w=4, color="text", graph=False)
+    b.stat("GPU solves running", "prism_gpuq_running", w=3, color="purple", graph=False)
+    b.stat("GPU solves waiting", "prism_gpuq_pending", w=3, color="orange", graph=False)
+    job_table(b, h=11)
+    by_solve = "max by (solve) ({})".format
+    _table(b, "GPU solves", [
+        "max by (solve, run, state, where) (prism_gpuq_solve_info)", by_solve("prism_gpuq_solve_progress_ratio"),
+        by_solve("prism_gpuq_solve_elapsed_seconds"), by_solve("prism_gpuq_solve_wait_seconds"),
+    ], {"solve": "solve", "run": "run", "state": "state", "where": "card", "Value #B": "progress",
+        "Value #C": "running for", "Value #D": "waited"}, sort="solve", h=8, overrides=[
+            _col("solve", 210), _state_col(), _col("card", 190), _progress_col(),
+            *[_col(c, 110, unit="dthms") for c in ("running for", "waited")]],
+        description="Single transports in the gpuq spool, oldest first; each job above submits these one after another. "
+                    "Progress is batches done.")
+    _table(b, "Finished in the last 3 days", [
+        "max by (id, name, state, where, exit_code) (prism_jobq_job_ended_timestamp_seconds) * 1000",
+        "max by (id) (prism_jobq_job_duration_seconds)",
+    ], {"id": "id", "name": "job", "state": "state", "where": "node", "exit_code": "exit code",
+        "Value #A": "ended", "Value #B": "ran for"}, sort="Value #A", desc=True, w=12, h=11, overrides=[
+            _col("id", 55), _state_col(), _col("node", 110), _col("exit code", 80),
+            _col("ended", 190, unit="dateTimeAsLocal"), _col("ran for", 105, unit="dthms")])
+    b.ts("Estimated time left", ("prism_jobq_job_left_seconds * on (id) group_left (name) "
+                                 "max by (id, name) (prism_jobq_job_info)", "#{{id}} {{name}}"), unit="dtdurations",
+         w=12, h=11, description="A good estimate falls one hour per hour. Flat or rising: the job is slower than expected.")
+    b.ts("Jobs", ('prism_jobq_jobs{state=~"running|queued|held"}', "{{state}}"), w=12, h=6)
+    b.ts("Scheduler and GPU worker heartbeat age", ("prism_jobq_heartbeat_age_seconds", "jobq {{host}}"),
+         ("prism_gpuq_heartbeat_age_seconds", "gpuq {{host}}"), unit="s", w=12, h=6)
+    return b
+
+
 def overview() -> Board:
     b = Board("prism-overview", "PRISM overview", refresh="10s")
     b.stat("Particles / second", PPS, unit="short", w=8, h=7, color="orange", decimals=2,
@@ -126,6 +380,8 @@ def overview() -> Board:
     b.stat("GPU power (W)", "sum(prism_gpu_power_watts)", unit="watt", w=4, h=3, color="red", graph=False)
     b.stat("GPU energy (range)", "sum(increase(prism_gpu_energy_joules_total[$__range])) / 3.6e6", unit="kwatth",
            w=4, h=3, color="red", graph=False, decimals=1)
+    b.row("Queue")
+    job_table(b)
     b.row("Inactive and active batches")
     for name, be, color in (("GPU", "gpu", "purple"), ("CPU", "cpu", "green")):
         for phase in ("inactive", "active"):
@@ -225,6 +481,12 @@ def hosts() -> Board:
          unit="percentunit", w=12, defaults={"max": 1, "min": 0})
     b.ts("NFS client ops", (f'sum by (host, method) (rate(node_nfs_requests_total{{{h}}}[1m])) > 0',
                             "{{host}} {{method}}"), unit="ops", w=12)
+    b.stat("Last NAS backup", "prism_backup_timestamp_seconds * 1000", unit="dateTimeFromNow", w=6, h=8, graph=False,
+           color="text", description="Nightly at 03:00 (prism-backup.timer)")
+    b.stat("NAS backup result", "prism_backup_ok", w=6, h=8, graph=False, defaults={
+        "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [
+            {"color": "red", "value": None}, {"color": "green", "value": 1}]},
+        "mappings": [{"type": "value", "options": {"0": {"text": "failed"}, "1": {"text": "ok"}}}]})
     b.ts("Exporter collect time", ("prism_exporter_scrape_seconds", "{{host}}"), unit="s", w=12)
     return b
 
@@ -309,7 +571,7 @@ def logs() -> Board:
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    boards = [overview(), gpus(), hosts(), containers(), campaign(), logs()]
+    boards = [overview(), queue(), runs(), gpus(), hosts(), containers(), campaign(), logs()]
     links = [{"title": "Dashboards", "type": "dashboards", "tags": ["prism"], "asDropdown": False,
               "includeVars": False, "keepTime": True},
              {"title": "Status dashboard", "type": "link", "url": "http://192.168.120.227:8050/",

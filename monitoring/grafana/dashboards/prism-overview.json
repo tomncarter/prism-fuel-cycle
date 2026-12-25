@@ -599,7 +599,7 @@
   },
   {
    "type": "row",
-   "title": "Inactive and active batches",
+   "title": "Queue",
    "collapsed": false,
    "panels": [],
    "gridPos": {
@@ -611,6 +611,462 @@
    "id": 13
   },
   {
+   "type": "table",
+   "title": "Job queue",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 20,
+    "w": 24,
+    "h": 9
+   },
+   "id": 14,
+   "targets": [
+    {
+     "expr": "max by (id, name, state, where, backend, status, basis) (prism_jobq_job_info)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_position)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "B"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_progress_ratio)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "C"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_work_done)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "D"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_work_total)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "E"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_elapsed_seconds)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "F"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_start_in_seconds)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "G"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_left_seconds)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "H"
+    },
+    {
+     "expr": "max by (id) (prism_jobq_job_finish_timestamp_seconds) * 1000",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "I"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "\u2013"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "id"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 55
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "running": {
+            "color": "green",
+            "index": 0,
+            "text": "running"
+           },
+           "queued": {
+            "color": "blue",
+            "index": 1,
+            "text": "queued"
+           },
+           "waiting": {
+            "color": "orange",
+            "index": 2,
+            "text": "waiting"
+           },
+           "held": {
+            "color": "yellow",
+            "index": 3,
+            "text": "held"
+           },
+           "done": {
+            "color": "text",
+            "index": 4,
+            "text": "done"
+           },
+           "failed": {
+            "color": "red",
+            "index": 5,
+            "text": "failed"
+           },
+           "cancelled": {
+            "color": "semi-dark-orange",
+            "index": 6,
+            "text": "cancelled"
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "node"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 110
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "on"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 55
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "progress"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "min",
+        "value": 0
+       },
+       {
+        "id": "max",
+        "value": 1
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "gauge",
+         "mode": "basic",
+         "valueDisplayMode": "text"
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "green"
+        }
+       },
+       {
+        "id": "custom.width",
+        "value": 170
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "done"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.width",
+        "value": 65
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "of"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.width",
+        "value": 55
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "running for"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dthms"
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "starts in"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dthms"
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "time left"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dthms"
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "finishes"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dateTimeAsLocal"
+       },
+       {
+        "id": "custom.width",
+        "value": 190
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "estimate from"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 150
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "Value #B",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "filterFieldsByName",
+     "options": {
+      "include": {
+       "names": [
+        "id",
+        "name",
+        "state",
+        "status",
+        "where",
+        "backend",
+        "Value #C",
+        "Value #D",
+        "Value #E",
+        "Value #F",
+        "Value #G",
+        "Value #H",
+        "Value #I",
+        "basis"
+       ]
+      }
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "indexByName": {
+       "id": 0,
+       "name": 1,
+       "state": 2,
+       "status": 3,
+       "where": 4,
+       "backend": 5,
+       "Value #C": 6,
+       "Value #D": 7,
+       "Value #E": 8,
+       "Value #F": 9,
+       "Value #G": 10,
+       "Value #H": 11,
+       "Value #I": 12,
+       "basis": 13
+      },
+      "renameByName": {
+       "name": "job",
+       "where": "node",
+       "backend": "on",
+       "Value #C": "progress",
+       "Value #D": "done",
+       "Value #E": "of",
+       "Value #F": "running for",
+       "Value #G": "starts in",
+       "Value #H": "time left",
+       "Value #I": "finishes",
+       "basis": "estimate from"
+      }
+     }
+    }
+   ],
+   "description": "Running jobs, then queued ones in the order they should start. Time left counts from now to the job's end, so for a queued job it includes the wait. Estimates scale the work left (GPU solves or depletion steps) by this job's own recent pace, or by similar finished jobs until it has one; a dash means there is nothing to base one on. The pace changes with how many jobs share the cards."
+  },
+  {
+   "type": "row",
+   "title": "Inactive and active batches",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "x": 0,
+    "y": 29,
+    "w": 24,
+    "h": 1
+   },
+   "id": 15
+  },
+  {
    "type": "stat",
    "title": "GPU inactive / s",
    "datasource": {
@@ -619,11 +1075,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 20,
+    "y": 30,
     "w": 6,
     "h": 4
    },
-   "id": 14,
+   "id": 16,
    "targets": [
     {
      "expr": "sum(rate(prism_histories_phase_total{backend=\"gpu\",phase=\"inactive\"}[5m]))",
@@ -669,11 +1125,11 @@
    },
    "gridPos": {
     "x": 6,
-    "y": 20,
+    "y": 30,
     "w": 6,
     "h": 4
    },
-   "id": 15,
+   "id": 17,
    "targets": [
     {
      "expr": "sum(rate(prism_histories_phase_total{backend=\"gpu\",phase=\"active\"}[5m]))",
@@ -719,11 +1175,11 @@
    },
    "gridPos": {
     "x": 12,
-    "y": 20,
+    "y": 30,
     "w": 6,
     "h": 4
    },
-   "id": 16,
+   "id": 18,
    "targets": [
     {
      "expr": "sum(rate(prism_histories_phase_total{backend=\"cpu\",phase=\"inactive\"}[5m]))",
@@ -769,11 +1225,11 @@
    },
    "gridPos": {
     "x": 18,
-    "y": 20,
+    "y": 30,
     "w": 6,
     "h": 4
    },
-   "id": 17,
+   "id": 19,
    "targets": [
     {
      "expr": "sum(rate(prism_histories_phase_total{backend=\"cpu\",phase=\"active\"}[5m]))",
@@ -819,11 +1275,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 24,
+    "y": 34,
     "w": 8,
     "h": 8
    },
-   "id": 18,
+   "id": 20,
    "targets": [
     {
      "expr": "sum by (backend, phase) (rate(prism_histories_phase_total[5m]))",
@@ -870,11 +1326,11 @@
    },
    "gridPos": {
     "x": 8,
-    "y": 24,
+    "y": 34,
     "w": 8,
     "h": 8
    },
-   "id": 19,
+   "id": 21,
    "targets": [
     {
      "expr": "prism_gpu_openmc_rate_particles_per_second",
@@ -921,11 +1377,11 @@
    },
    "gridPos": {
     "x": 16,
-    "y": 24,
+    "y": 34,
     "w": 8,
     "h": 8
    },
-   "id": 20,
+   "id": 22,
    "targets": [
     {
      "expr": "prism_cpu_openmc_rate_particles_per_second",
@@ -979,11 +1435,11 @@
    "panels": [],
    "gridPos": {
     "x": 0,
-    "y": 32,
+    "y": 42,
     "w": 24,
     "h": 1
    },
-   "id": 21
+   "id": 23
   },
   {
    "type": "timeseries",
@@ -994,11 +1450,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 33,
+    "y": 43,
     "w": 8,
     "h": 8
    },
-   "id": 22,
+   "id": 24,
    "targets": [
     {
      "expr": "prism_gpu_busy_ratio",
@@ -1044,11 +1500,11 @@
    },
    "gridPos": {
     "x": 8,
-    "y": 33,
+    "y": 43,
     "w": 8,
     "h": 8
    },
-   "id": 23,
+   "id": 25,
    "targets": [
     {
      "expr": "1 - avg by (host) (rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))",
@@ -1096,11 +1552,11 @@
    },
    "gridPos": {
     "x": 16,
-    "y": 33,
+    "y": 43,
     "w": 8,
     "h": 8
    },
-   "id": 24,
+   "id": 26,
    "targets": [
     {
      "expr": "node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes",
@@ -1145,11 +1601,11 @@
    "panels": [],
    "gridPos": {
     "x": 0,
-    "y": 41,
+    "y": 51,
     "w": 24,
     "h": 1
    },
-   "id": 25
+   "id": 27
   },
   {
    "type": "table",
@@ -1160,11 +1616,11 @@
    },
    "gridPos": {
     "x": 0,
-    "y": 42,
+    "y": 52,
     "w": 24,
     "h": 9
    },
-   "id": 26,
+   "id": 28,
    "targets": [
     {
      "expr": "prism_run_cycle",

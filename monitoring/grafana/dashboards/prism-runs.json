@@ -1,0 +1,3044 @@
+{
+ "uid": "prism-runs",
+ "title": "PRISM runs and tests",
+ "tags": [
+  "prism"
+ ],
+ "timezone": "browser",
+ "editable": false,
+ "refresh": "1m",
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "schemaVersion": 39,
+ "templating": {
+  "list": [
+   {
+    "name": "mission",
+    "label": "mission",
+    "multi": true,
+    "includeAll": true,
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    },
+    "refresh": 2,
+    "sort": 1,
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "prom"
+    },
+    "query": "label_values(prism_run_info, mission)",
+    "definition": "label_values(prism_run_info, mission)"
+   },
+   {
+    "name": "run",
+    "label": "run",
+    "multi": false,
+    "includeAll": false,
+    "current": {},
+    "refresh": 2,
+    "sort": 0,
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "prom"
+    },
+    "query": "query_result(sort_desc(prism_run_last_write_timestamp_seconds))",
+    "definition": "query_result(sort_desc(prism_run_last_write_timestamp_seconds))",
+    "regex": "/run=\"([^\"]+)\"/"
+   },
+   {
+    "name": "check",
+    "label": "loading checks",
+    "multi": true,
+    "includeAll": false,
+    "current": {},
+    "refresh": 2,
+    "sort": 0,
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "prom"
+    },
+    "query": "query_result(sort_desc(prism_check_last_write_timestamp_seconds * on (check) group_left () prism_check_info{state=\"done\"}))",
+    "definition": "query_result(sort_desc(prism_check_last_write_timestamp_seconds * on (check) group_left () prism_check_info{state=\"done\"}))",
+    "regex": "/check=\"([^\"]+)\"/"
+   }
+  ]
+ },
+ "panels": [
+  {
+   "type": "table",
+   "title": "Cycle runs",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 0,
+    "w": 24,
+    "h": 12
+   },
+   "id": 1,
+   "targets": [
+    {
+     "expr": "max by (run, mission, status, variant) (prism_run_info{mission=~\"$mission\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T1.1\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "B"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T1.2\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "C"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T1.4\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "D"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T2.1\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "E"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T2.2\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "F"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T3.6\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "G"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T5.1\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "H"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T7.1\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "I"
+    },
+    {
+     "expr": "max by (run) (prism_run_test{mission=~\"$mission\",test=\"T7.4\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "J"
+    },
+    {
+     "expr": "max by (run) (prism_run_cycles_done * on (run) group_left () max by (run) (prism_run_info{mission=~\"$mission\"}))",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "K"
+    },
+    {
+     "expr": "max by (run) (prism_run_cycles_target * on (run) group_left () max by (run) (prism_run_info{mission=~\"$mission\"}))",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "L"
+    },
+    {
+     "expr": "max by (run) (prism_run_last_write_timestamp_seconds * on (run) group_left () max by (run) (prism_run_info{mission=~\"$mission\"})) * 1000",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "M"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "\u2013"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "run"
+      },
+      "properties": [
+       {
+        "id": "links",
+        "value": [
+         {
+          "title": "Show this run below",
+          "url": "/d/prism-runs?var-run=${__value.raw:percentencode}&${mission:queryparam}&${check:queryparam}"
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 330
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "mission"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "status"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "running": {
+            "text": "running",
+            "color": "green",
+            "index": 0
+           },
+           "equilibrium": {
+            "text": "equilibrium",
+            "color": "green",
+            "index": 1
+           },
+           "complete": {
+            "text": "complete",
+            "color": "text",
+            "index": 2
+           },
+           "stopped": {
+            "text": "stopped",
+            "color": "orange",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 95
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycles"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 60
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "of"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 45
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T1.1 BOC k"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T1.2 length"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T1.4 CR"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T2.1 burnup"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T2.2 peak"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T3.6 rod"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T5.1 k \u03c3"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T7.1 equil."
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "T7.4 k max"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "variant"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 200
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last write"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dateTimeFromNow"
+       },
+       {
+        "id": "custom.width",
+        "value": 115
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "Value #M",
+        "desc": true
+       }
+      ]
+     }
+    },
+    {
+     "id": "filterFieldsByName",
+     "options": {
+      "include": {
+       "names": [
+        "run",
+        "mission",
+        "status",
+        "Value #K",
+        "Value #L",
+        "Value #B",
+        "Value #C",
+        "Value #D",
+        "Value #E",
+        "Value #F",
+        "Value #G",
+        "Value #H",
+        "Value #I",
+        "Value #J",
+        "variant",
+        "Value #M"
+       ]
+      }
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "indexByName": {
+       "run": 0,
+       "mission": 1,
+       "status": 2,
+       "Value #K": 3,
+       "Value #L": 4,
+       "Value #B": 5,
+       "Value #C": 6,
+       "Value #D": 7,
+       "Value #E": 8,
+       "Value #F": 9,
+       "Value #G": 10,
+       "Value #H": 11,
+       "Value #I": 12,
+       "Value #J": 13,
+       "variant": 14,
+       "Value #M": 15
+      },
+      "renameByName": {
+       "Value #K": "cycles",
+       "Value #L": "of",
+       "Value #B": "T1.1 BOC k",
+       "Value #C": "T1.2 length",
+       "Value #D": "T1.4 CR",
+       "Value #E": "T2.1 burnup",
+       "Value #F": "T2.2 peak",
+       "Value #G": "T3.6 rod",
+       "Value #H": "T5.1 k \u03c3",
+       "Value #I": "T7.1 equil.",
+       "Value #J": "T7.4 k max",
+       "Value #M": "last write"
+      }
+     }
+    }
+   ],
+   "description": "Click a run to show it below. T1.1 BOEC k within \u00b1200 pcm of its target \u00b7 T1.2 every cycle reaches its length (k at each step \u00b1200 pcm, bank-out EOC k \u2265 1.002 at 2\u03c3) \u00b7 T1.4 CR within \u00b15% of Triplett \u00b7 T2.1 average discharge burnup \u00b15 MWd/kg \u00b7 T2.2 peak \u2264 1.05\u00d7 Triplett \u00b7 T3.6 stuck-rod shutdown margin \u2265 1000 pcm at 2\u03c3, every cycle \u00b7 T5.1 BOEC \u03c3 \u2264 15 pcm \u00b7 T7.1 equilibrium over 3 cycles \u00b7 T7.4 no BOEC k above k_max. n/a: no published target or no movable bank."
+  },
+  {
+   "type": "row",
+   "title": "Selected run: $run",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "x": 0,
+    "y": 12,
+    "w": 24,
+    "h": 1
+   },
+   "id": 2
+  },
+  {
+   "type": "table",
+   "title": "Tests",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 13,
+    "w": 24,
+    "h": 12
+   },
+   "id": 3,
+   "targets": [
+    {
+     "expr": "max by (test, detail) (prism_run_test{run=\"$run\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "\u2013"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "test"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 70
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "result"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "fail",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "pass",
+            "color": "green",
+            "index": 1
+           },
+           "2": {
+            "text": "pending",
+            "color": "yellow",
+            "index": 2
+           },
+           "3": {
+            "text": "n/a",
+            "color": "text",
+            "index": 3
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "detail"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "auto",
+         "wrapText": true
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "test",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "filterFieldsByName",
+     "options": {
+      "include": {
+       "names": [
+        "test",
+        "Value",
+        "detail"
+       ]
+      }
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "indexByName": {
+       "test": 0,
+       "Value": 1,
+       "detail": 2
+      },
+      "renameByName": {
+       "Value": "result"
+      }
+     }
+    }
+   ],
+   "description": "T1.1 BOEC k within \u00b1200 pcm of its target \u00b7 T1.2 every cycle reaches its length (k at each step \u00b1200 pcm, bank-out EOC k \u2265 1.002 at 2\u03c3) \u00b7 T1.4 CR within \u00b15% of Triplett \u00b7 T2.1 average discharge burnup \u00b15 MWd/kg \u00b7 T2.2 peak \u2264 1.05\u00d7 Triplett \u00b7 T3.6 stuck-rod shutdown margin \u2265 1000 pcm at 2\u03c3, every cycle \u00b7 T5.1 BOEC \u03c3 \u2264 15 pcm \u00b7 T7.1 equilibrium over 3 cycles \u00b7 T7.4 no BOEC k above k_max. n/a: no published target or no movable bank."
+  },
+  {
+   "type": "trend",
+   "title": "k by cycle",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 25,
+    "w": 12,
+    "h": 8
+   },
+   "id": 4,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"boec_keff|eoec_keff|eoc_bank_out_k|k_target\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     },
+     "decimals": 4
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "boec_keff"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "BOEC"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "eoec_keff"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "EOEC"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "eoc_bank_out_k"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "EOC, bank out"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "k_target"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "target"
+       },
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          8,
+          6
+         ]
+        }
+       },
+       {
+        "id": "custom.showPoints",
+        "value": "never"
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "text"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "cycle",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "type": "trend",
+   "title": "Conversion ratio",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 25,
+    "w": 12,
+    "h": 8
+   },
+   "id": 5,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"conversion_ratio|cr_target\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     },
+     "decimals": 3
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "conversion_ratio"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CR"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cr_target"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Triplett"
+       },
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          8,
+          6
+         ]
+        }
+       },
+       {
+        "id": "custom.showPoints",
+        "value": "never"
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "text"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "cycle",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "type": "trend",
+   "title": "Control bank insertion (rod-programme runs)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 33,
+    "w": 12,
+    "h": 8
+   },
+   "id": 6,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"bank_insertion_.*\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "bank_insertion_boc"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "first step"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "bank_insertion_eoc"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "last step"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "cycle",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ],
+   "description": "Fraction of the active height. Empty for runs without the rod programme."
+  },
+  {
+   "type": "trend",
+   "title": "Discharge burnup (MWd/kg HM)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 33,
+    "w": 12,
+    "h": 8
+   },
+   "id": 7,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"burnup_.*\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     },
+     "decimals": 1
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "burnup_avg"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "average"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "burnup_peak"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "peak"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "burnup_avg_target"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "Triplett average"
+       },
+       {
+        "id": "custom.lineStyle",
+        "value": {
+         "fill": "dash",
+         "dash": [
+          8,
+          6
+         ]
+        }
+       },
+       {
+        "id": "custom.showPoints",
+        "value": "never"
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "text"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "cycle",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ],
+   "description": "Needs the run's burnup table (written when a run ends and by the 06:00 post-processing)."
+  },
+  {
+   "type": "trend",
+   "title": "Stuck-rod shutdown margin, pcm (rod-programme runs)",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 41,
+    "w": 12,
+    "h": 8
+   },
+   "id": 8,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"stuck_rod_margin_.*\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     },
+     "decimals": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stuck_rod_margin_pcm"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "fresh absorber"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stuck_rod_margin_eol_pcm"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "end of absorber life"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "cycle",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ],
+   "description": "T3.6 needs 1000 pcm. The end-of-life line is reported only."
+  },
+  {
+   "type": "trend",
+   "title": "Reload scale",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 41,
+    "w": 12,
+    "h": 8
+   },
+   "id": 9,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"reload_scale\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     },
+     "decimals": 3
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reload_scale"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reload / startup fissile"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "cycle",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "type": "table",
+   "title": "Cycles",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 49,
+    "w": 24,
+    "h": 9
+   },
+   "id": 10,
+   "targets": [
+    {
+     "expr": "max by (cycle, field) (prism_run_record{run=\"$run\",field=~\"boec_keff|boec_keff_unc|eoec_keff|conversion_ratio|tru_mass_kg|external_tru_kg|enriched_u_kg|reload_scale|cycle_days\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "\u2013"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.width",
+        "value": 70
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "boec_keff"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "BOEC k"
+       },
+       {
+        "id": "decimals",
+        "value": 5
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "boec_keff_unc"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "BOEC \u03c3"
+       },
+       {
+        "id": "decimals",
+        "value": 5
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "eoec_keff"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "EOEC k"
+       },
+       {
+        "id": "decimals",
+        "value": 5
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "conversion_ratio"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "CR"
+       },
+       {
+        "id": "decimals",
+        "value": 3
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "tru_mass_kg"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "in-core TRU (kg)"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "external_tru_kg"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "external TRU (kg)"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "enriched_u_kg"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "enriched U (kg)"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "reload_scale"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "reload scale"
+       },
+       {
+        "id": "decimals",
+        "value": 4
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "cycle_days"
+      },
+      "properties": [
+       {
+        "id": "displayName",
+        "value": "days"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "field",
+      "rowField": "cycle",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "cycle\\field",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "cycle\\field",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "cycle\\field": "cycle"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "type": "row",
+   "title": "Startup-core loading checks",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "x": 0,
+    "y": 58,
+    "w": 24,
+    "h": 1
+   },
+   "id": 11
+  },
+  {
+   "type": "table",
+   "title": "Loading checks",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 59,
+    "w": 24,
+    "h": 10
+   },
+   "id": 12,
+   "targets": [
+    {
+     "expr": "max by (check, state, fuel) (prism_check_info)",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    },
+    {
+     "expr": "max by (check) (prism_check_value{field=\"k_boc_out\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "B"
+    },
+    {
+     "expr": "max by (check) (prism_check_value{field=\"bank_worth_pcm\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "C"
+    },
+    {
+     "expr": "max by (check) (prism_check_value{field=\"max_days_at_limit\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "D"
+    },
+    {
+     "expr": "max by (check) (prism_check_value{field=\"stuck_rod_margin_pcm\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "E"
+    },
+    {
+     "expr": "max by (check) (prism_check_value{field=\"stuck_rod_margin_eol_pcm\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "F"
+    },
+    {
+     "expr": "max by (check) (prism_check_last_write_timestamp_seconds) * 1000",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "G"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "\u2013"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "check"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 360
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "state"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "running": {
+            "color": "green",
+            "index": 0,
+            "text": "running"
+           },
+           "queued": {
+            "color": "blue",
+            "index": 1,
+            "text": "queued"
+           },
+           "waiting": {
+            "color": "orange",
+            "index": 2,
+            "text": "waiting"
+           },
+           "held": {
+            "color": "yellow",
+            "index": 3,
+            "text": "held"
+           },
+           "done": {
+            "color": "text",
+            "index": 4,
+            "text": "done"
+           },
+           "failed": {
+            "color": "red",
+            "index": 5,
+            "text": "failed"
+           },
+           "cancelled": {
+            "color": "semi-dark-orange",
+            "index": 6,
+            "text": "cancelled"
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "BOC k, bank out"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 5
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "bank worth (pcm)"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "longest cycle (d)"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stuck-rod margin (pcm)"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "thresholds"
+        }
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "red",
+           "value": null
+          },
+          {
+           "color": "green",
+           "value": 1000
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "margin at EOL (pcm)"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "color",
+        "value": {
+         "mode": "thresholds"
+        }
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "red",
+           "value": null
+          },
+          {
+           "color": "green",
+           "value": 1000
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "last write"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dateTimeFromNow"
+       },
+       {
+        "id": "custom.width",
+        "value": 130
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "Value #G",
+        "desc": true
+       }
+      ]
+     }
+    },
+    {
+     "id": "filterFieldsByName",
+     "options": {
+      "include": {
+       "names": [
+        "check",
+        "state",
+        "fuel",
+        "Value #B",
+        "Value #C",
+        "Value #D",
+        "Value #E",
+        "Value #F",
+        "Value #G"
+       ]
+      }
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "indexByName": {
+       "check": 0,
+       "state": 1,
+       "fuel": 2,
+       "Value #B": 3,
+       "Value #C": 4,
+       "Value #D": 5,
+       "Value #E": 6,
+       "Value #F": 7,
+       "Value #G": 8
+      },
+      "renameByName": {
+       "Value #B": "BOC k, bank out",
+       "Value #C": "bank worth (pcm)",
+       "Value #D": "longest cycle (d)",
+       "Value #E": "stuck-rod margin (pcm)",
+       "Value #F": "margin at EOL (pcm)",
+       "Value #G": "last write"
+      }
+     }
+    }
+   ],
+   "description": "Every startup core checked with fuel_cycle.loading_check. Longest cycle: the last day the bank-out core still has k \u2265 1.002. Stuck-rod margins are colored against the 1000 pcm needed."
+  },
+  {
+   "type": "trend",
+   "title": "Bank-out k over the first cycle",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 69,
+    "w": 10,
+    "h": 10
+   },
+   "id": 13,
+   "targets": [
+    {
+     "expr": "max by (check, day) (prism_check_k{check=~\"$check\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "lineWidth": 2,
+      "showPoints": "always",
+      "pointSize": 6,
+      "spanNulls": true,
+      "axisLabel": ""
+     },
+     "decimals": 4
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "day"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "xField": "day",
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "none"
+    }
+   },
+   "transformations": [
+    {
+     "id": "groupingToMatrix",
+     "options": {
+      "columnField": "check",
+      "rowField": "day",
+      "valueField": "Value"
+     }
+    },
+    {
+     "id": "convertFieldType",
+     "options": {
+      "conversions": [
+       {
+        "targetField": "day\\check",
+        "destinationType": "number"
+       }
+      ]
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "day\\check",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "renameByName": {
+       "day\\check": "day"
+      }
+     }
+    }
+   ],
+   "description": "The loading checks picked at the top. Appears when a check finishes."
+  },
+  {
+   "type": "table",
+   "title": "Selected checks by cycle length",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prom"
+   },
+   "gridPos": {
+    "x": 10,
+    "y": 69,
+    "w": 14,
+    "h": 10
+   },
+   "id": 14,
+   "targets": [
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"k_eoc\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "A"
+    },
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"swing_pcm\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "B"
+    },
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"k_boc_needed\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "C"
+    },
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"eoc_ok\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "D"
+    },
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"bank_can_hold\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "E"
+    },
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"stuck_rod_ok\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "F"
+    },
+    {
+     "expr": "max by (check, days) (prism_check_length{check=~\"$check\",field=\"within_k_max\"})",
+     "format": "table",
+     "instant": true,
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prom"
+     },
+     "refId": "G"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "\u2013"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "days"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 60
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "EOC k"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 4
+       },
+       {
+        "id": "custom.width",
+        "value": 75
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "swing (pcm)"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "BOC k needed"
+      },
+      "properties": [
+       {
+        "id": "decimals",
+        "value": 4
+       },
+       {
+        "id": "custom.width",
+        "value": 125
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "EOC"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "no",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "yes",
+            "color": "green",
+            "index": 1
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "bank holds"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "no",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "yes",
+            "color": "green",
+            "index": 1
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stuck rod"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "no",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "yes",
+            "color": "green",
+            "index": 1
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "under k max"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-text"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "0": {
+            "text": "no",
+            "color": "red",
+            "index": 0
+           },
+           "1": {
+            "text": "yes",
+            "color": "green",
+            "index": 1
+           }
+          }
+         }
+        ]
+       },
+       {
+        "id": "custom.width",
+        "value": 105
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "check",
+        "desc": false
+       }
+      ]
+     }
+    },
+    {
+     "id": "filterFieldsByName",
+     "options": {
+      "include": {
+       "names": [
+        "check",
+        "days",
+        "Value #A",
+        "Value #B",
+        "Value #C",
+        "Value #D",
+        "Value #E",
+        "Value #F",
+        "Value #G"
+       ]
+      }
+     }
+    },
+    {
+     "id": "organize",
+     "options": {
+      "indexByName": {
+       "check": 0,
+       "days": 1,
+       "Value #A": 2,
+       "Value #B": 3,
+       "Value #C": 4,
+       "Value #D": 5,
+       "Value #E": 6,
+       "Value #F": 7,
+       "Value #G": 8
+      },
+      "renameByName": {
+       "Value #A": "EOC k",
+       "Value #B": "swing (pcm)",
+       "Value #C": "BOC k needed",
+       "Value #D": "EOC",
+       "Value #E": "bank holds",
+       "Value #F": "stuck rod",
+       "Value #G": "under k max"
+      }
+     }
+    }
+   ],
+   "description": "Whether the core reaches each cycle length, and whether the bank can hold the excess k it needs."
+  }
+ ],
+ "links": [
+  {
+   "title": "Dashboards",
+   "type": "dashboards",
+   "tags": [
+    "prism"
+   ],
+   "asDropdown": false,
+   "includeVars": false,
+   "keepTime": true
+  },
+  {
+   "title": "Status dashboard",
+   "type": "link",
+   "url": "http://192.168.120.227:8050/",
+   "targetBlank": true,
+   "icon": "external link"
+  }
+ ],
+ "graphTooltip": 1
+}

@@ -22,8 +22,12 @@ Histories
       job can be missed (one interval in ~minutes).  Other CPU transports (CPU searches, CPU
       depletion) are not counted.
 --cluster (one host only)
-      jobq/gpuq queue sizes, running jobs, and each active cycle run's cycle, step, rod bank,
+      jobq/gpuq queue sizes; every running, queued and held job with its phase, progress and
+      estimated time left (job_progress.py), jobs that ended in the last 3 days, every GPU solve in
+      the spool; and each active cycle run's cycle, step, rod bank,
       latest k and stuck-rod margins (cycle_state.json, rod_program.json, stuck_rod.json).
+      /results (its own Prometheus job, once a minute): results and test verdicts of every run and
+      loading check (run_results.py).
 """
 from __future__ import annotations
 
@@ -42,6 +46,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import job_progress  # noqa: E402
+import run_results  # noqa: E402
 import status_dashboard as sd  # noqa: E402  (stdlib only; GPU sysfs readers)
 
 HOST = os.environ.get("PRISM_HOST") or socket.gethostname().split(".")[0]
@@ -50,6 +57,7 @@ STATE_DIR = ROOT / "monitoring" / "state"
 DOCKER_SOCK = "/var/run/docker.sock"
 BATCH_RE = re.compile(r"^\s+(\d+)/\d+\s+[\d.]+", re.M)
 RATE_RE = re.compile(r"Calculation Rate \((\w+)\)\s+=\s+([\d.eE+]+)")
+ENDED_JOB_S = 3 * 86400       # finished jobs stay listed this long
 ACTIVE_RUN_S = 6 * 3600       # a run is active if its gpu_spool or newest cycle changed this recently
 
 
@@ -359,6 +367,74 @@ def queue_jobs() -> list[dict]:
     return (_json(ROOT / "queue" / "queue.json") or {}).get("jobs", [])
 
 
+_PROGRESS = job_progress.Progress(ROOT)
+
+
+def job_metrics(m: Metrics, jobs: list[dict]) -> None:
+    """The queue, one job per id: labels in prism_jobq_job_info, numbers in series keyed by id only."""
+    now = time.time()
+    rows = _PROGRESS.rows(jobs, now)
+    for pos, r in enumerate(rows, 1):
+        j, lab = r["job"], dict(id=r["id"])
+        running = r["state"] == "running"
+        want = "/".join(str(x) for x in (j.get("host_want") or "any", j.get("node", "any")))
+        where = f"{j.get('host') or 'compute2'}:{j.get('node_used')}" if running else \
+            "any" if want == "any/any" else want.replace("/", ":")
+        m.add("prism_jobq_job_info", 1, dict(id=r["id"], name=j["name"], state=r["state"], kind=r["kind"], where=where,
+                                             backend="GPU" if j.get("gpu") else "CPU", status=r["phase"], basis=r["basis"]),
+              "Running, queued and held jobq jobs")
+        m.add("prism_jobq_job_position", pos, lab, "Order: running first, then by expected start")
+        m.add("prism_jobq_job_elapsed_seconds", r["elapsed"], lab, "Time since a running job started")
+        m.add("prism_jobq_job_start_in_seconds", r["start_in"], lab, "Expected wait before a queued job starts")
+        m.add("prism_jobq_job_left_seconds", r["left"], lab, "Estimated time until the job finishes (wait included)")
+        if r["left"] is not None:
+            m.add("prism_jobq_job_finish_timestamp_seconds", now + r["left"], lab, "Estimated finish time")
+        if running and r["total"]:
+            m.add("prism_jobq_job_progress_ratio", r["done"] / r["total"], lab, "Fraction of the job's work done")
+            m.add("prism_jobq_job_work_done", r["done"], {**lab, "unit": r["unit"]}, "Solves or depletion steps done")
+            m.add("prism_jobq_job_work_total", r["total"], {**lab, "unit": r["unit"]}, "Solves or depletion steps in the job")
+    live = [r for r in rows if r["state"] != "held"]
+    known = [r["left"] for r in live if r["left"] is not None]
+    m.add("prism_jobq_jobs_without_estimate", len(live) - len(known), None, "Running or queued jobs with no time estimate")
+    if len(known) == len(live):       # otherwise the end of the queue isn't known
+        m.add("prism_jobq_queue_left_seconds", max(known, default=0), None, "Estimated time until the queue is empty")
+    for j in jobs:
+        end, start = job_progress.ts(j.get("ended_at")), job_progress.ts(j.get("started_at"))
+        if j["state"] in ("done", "failed", "cancelled") and end and now - end < ENDED_JOB_S:
+            m.add("prism_jobq_job_ended_timestamp_seconds", end,
+                  dict(id=j["id"], name=j["name"], state=j["state"], where=f"{j['host']}:{j.get('node_used')}"
+                       if j.get("host") else "", exit_code=j.get("exit_code")), "End time of recently finished jobs")
+            m.add("prism_jobq_job_duration_seconds", end - start if start else None, dict(id=j["id"]),
+                  "Run time of recently finished jobs")
+
+
+def _solve_progress(d: Path) -> float | None:
+    """Fraction of a GPU solve's batches done, from the end of its log."""
+    try:
+        total = int(re.search(r"<batches>\s*(\d+)", (d / "settings.xml").read_text()).group(1))
+        with open(d / "openmc.log", "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            done = [int(b) for b in BATCH_RE.findall(f.read().decode(errors="replace"))]
+    except (OSError, AttributeError):
+        return None
+    return min(done[-1] / total, 1.0) if done and total else 0.0
+
+
+def solve_metrics(m: Metrics, d: Path, claim: dict | None) -> None:
+    job = _json(d / "job.json") or {}
+    now, lab = time.time(), dict(solve=d.name)
+    m.add("prism_gpuq_solve_info", 1, dict(solve=d.name, run=d.parts[-3], state="running" if claim else "waiting",
+                                           where=f"{claim.get('host') or 'compute2'} {claim.get('card', '')}" if claim else ""),
+          "GPU solves in the spool")
+    if job.get("created"):
+        m.add("prism_gpuq_solve_wait_seconds", max((claim or {}).get("time", now) - job["created"], 0), lab,
+              "Time a GPU solve waited (so far) for a card")
+    if claim:
+        m.add("prism_gpuq_solve_elapsed_seconds", now - claim.get("time", now), lab, "Time a GPU solve has been on its card")
+        m.add("prism_gpuq_solve_progress_ratio", _solve_progress(d), lab, "Fraction of a GPU solve's batches done")
+
+
 def cluster_metrics(m: Metrics, runs: list[Path], jobs: list[dict]) -> None:
     counts: dict[str, int] = {}
     for j in jobs:
@@ -369,6 +445,10 @@ def cluster_metrics(m: Metrics, runs: list[Path], jobs: list[dict]) -> None:
                   "Running jobq jobs")
     for state in ("queued", "held", "running", "done", "failed", "cancelled"):
         m.add("prism_jobq_jobs", counts.get(state, 0), dict(state=state), "jobq jobs by state")
+    try:
+        job_metrics(m, jobs)
+    except Exception as e:            # an odd job must not take the queue counts down
+        print(f"jobs: {e!r}", flush=True)
     pending = running = 0
     per_host: dict[str, int] = {}
     for job in RUNS.glob("*/gpu_spool/*/job.json"):
@@ -376,6 +456,7 @@ def cluster_metrics(m: Metrics, runs: list[Path], jobs: list[dict]) -> None:
         if (d / "result.json").exists():
             continue
         claim = _json(d / "claim")
+        solve_metrics(m, d, claim)
         if claim:
             running += 1
             h = claim.get("host") or "compute2"
@@ -447,6 +528,8 @@ class Exporter:
         self.hist = HistoryCounter(HOST, STATE_DIR)
         self.text = "# starting\n"
         self.lock = threading.Lock()
+        self.results = run_results.Results(ROOT, _PROGRESS)
+        self.results_lock = threading.Lock()
         self.stop = threading.Event()
 
     def loop(self) -> None:
@@ -484,6 +567,13 @@ class Exporter:
                 self.save()
                 last_save = time.time()
 
+    def results_text(self) -> str:
+        m = Metrics()
+        with self.results_lock:
+            for name, value, labels, help_ in self.results.samples(queue_jobs()):
+                m.add(name, value, labels, help_)
+        return m.text()
+
     def save(self) -> None:
         try:
             self.hist.save()
@@ -502,12 +592,16 @@ def main() -> None:
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path.split("?")[0] != "/metrics":
+            path = self.path.split("?")[0]
+            if path == "/results" and ex.cluster:
+                body = ex.results_text().encode()
+            elif path == "/metrics":
+                with ex.lock:
+                    body = ex.text.encode()
+            else:
                 self.send_response(404)
                 self.end_headers()
                 return
-            with ex.lock:
-                body = ex.text.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.send_header("Content-Length", str(len(body)))

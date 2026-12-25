@@ -285,6 +285,14 @@ GPU solves (gpuq spool, owned by the claim's host) and CPU axial companions (own
 phase is `prism_gpu_openmc_rate_particles_per_second` (card) / `prism_cpu_openmc_rate_particles_per_second` (run); `rate()` = particles per second, lifetime totals in `monitoring/state/<host>.json` (git-ignored).
 `--cluster` (compute2 only) adds jobq/gpuq queues and each active run's cycle, transports, bank, k and stuck-rod
 margins. Compose containers have no `docker run` client, so jobq ignores them; the dashboard skips `prism-monitoring-*`.
+Queue dashboard (`prism-queue`, 2026-12-24; job table also on the overview): `monitoring/job_progress.py` gives every running/queued/held job a
+status, progress, time left and expected start (`prism_jobq_job_*{id}`; names and status in `prism_jobq_job_info`), plus GPU solves
+(`prism_gpuq_solve_*`). loading_check counts solves in `seeds.jsonl`, cycle_runner counts depletion steps (`timing.json`), other jobs use the median of finished
+jobs with the same script; `basis` names the source, and no data = no estimate. `simulate` mirrors `jobq.tick`'s placement: change both together.
+Runs dashboard (`prism-runs`, 2026-12-24): every cycle run with its T-test verdicts, one run's tests and per-cycle charts, and the loading checks.
+`monitoring/run_results.py` serves them at the exporter's `/results` (own Prometheus job, 60 s); verdicts come from `status_dashboard.tests`, so
+`status_dashboard.py` must stay (jobq and the exporter import it) even if its web service is stopped.
+After editing the exporter: `docker restart prism-monitoring-prism-exporter-1`.
 Dashboards are generated: edit `monitoring/build_dashboards.py`, run it (Grafana reloads within 30 s). All containers
 use the host network; Prometheus scrapes compute1 over 10.100.0.2.
 ```bash

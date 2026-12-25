@@ -132,3 +132,21 @@ def test_old_state_without_inactive_and_cpu_rates(tmp_path):
     assert c.cpu_rate == {"r1": {"inactive": 2000.0, "active": 1000.0}}
     c.poll([], jobs)                                    # run finished: its gauge goes
     assert c.cpu_rate == {}
+
+
+def test_job_metrics_labels_and_ended_jobs(tmp_path, monkeypatch):
+    import time
+    from datetime import datetime
+    monkeypatch.setattr(pe, "_PROGRESS", pe.job_progress.Progress(tmp_path))
+    now = datetime.now().astimezone().isoformat()
+    base = dict(argv=["python", "x.py"], node="any", after=[], gpu=True)
+    jobs = [dict(base, id=1, name="a", state="done", host="h1", node_used=0, started_at=now, ended_at=now, exit_code=0),
+            dict(base, id=2, name="b", state="running", host="h1", node_used=1, started_at=now),
+            dict(base, id=3, name="c", state="queued", argv=["python", "-c", "1"])]
+    m = pe.Metrics()
+    pe.job_metrics(m, jobs)
+    t = m.text()
+    assert 'name="b",state="running",kind="x",where="h1:1",backend="GPU"' in t
+    assert 'name="c",state="queued",kind="other",where="any"' in t
+    assert 'prism_jobq_job_ended_timestamp_seconds{id="1",name="a",state="done"' in t
+    assert "prism_jobq_queue_left_seconds" not in t          # unknown while a job has no estimate

@@ -178,8 +178,6 @@
     "fuel_cycle": {
         "reload_mode": "tru",
         "external_feed": "triplett_unf",
-        "k_target": 1.03,
-        "k_max": 1.04,
         "rod_program": true,
         "rod_bank": [
             "control"
@@ -190,6 +188,8 @@
         "depletion_backend": "gpu",
         "reaction_rate_mode": "flux",
         "gpu_trim_eps": 0.0001,
-        "gpu_strict": true
+        "gpu_strict": true,
+        "fixed_reload": true,
+        "driver_cycles": 4
     }
 }

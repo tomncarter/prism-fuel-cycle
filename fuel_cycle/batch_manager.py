@@ -69,9 +69,11 @@ class BatchConfig:
         })
 
     @classmethod
-    def prism_breeder(cls, blanket_cycles: int = 4) -> BatchConfig:
-        """3-batch drivers plus internal/radial blankets with their own residence."""
-        cfg = cls.prism_unf_recycle()
+    def prism_breeder(cls, blanket_cycles: int = 4, driver_cycles: int = 3) -> BatchConfig:
+        """Drivers (3-batch by default; Triplett's UNF core is 4-batch) plus internal/radial blankets
+        with their own residence."""
+        cfg = cls(zones={t: ZoneConfig(max_cycles_in_core=driver_cycles, cooling_cycles=1)
+                         for t in ("inner_fuel", "outer_fuel")})
         for t in ("internal_blanket", "radial_blanket"):
             cfg.zones[t] = ZoneConfig(max_cycles_in_core=blanket_cycles, cooling_cycles=1)
         return cfg

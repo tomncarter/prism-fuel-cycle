@@ -1,6 +1,6 @@
 # Depletion on GPUs: speed, optimizations and status
 
-As of 2026-12-23. Numbers marked *projected* were not measured directly.
+As of 2026-12-24. The pin-level timings below were measured before the [coordinate-reset fix](#coordinate-reset-bug-fixed-2026-12-24). Numbers marked *projected* were not measured directly.
 
 A pin-level PRISM depletion solve took 65 minutes on a 24-core CPU node. It now takes 8.5 minutes on one Intel
 Arc Pro B60, for the same 5 million active histories. The card alone accounts for only part of that. The rest
@@ -289,6 +289,35 @@ waiting for a card.
 - **Energy** (`t1`): the B60 ran about 1.3× more histories per joule than the CPU node, counting card and
   socket power, or 1.6× counting only power above idle. It is also much quieter.
 
+## Coordinate-reset bug (fixed 2026-12-24)
+
+**Every GPU solve before 2026-12-24 with explicit pins and movable rods is wrong.** k reads 300–1,000 pcm low in campaign 1's cores.
+
+- **Cause:** on a surface crossing, OpenMC clears a neutron's leftover position data for deeper geometry levels. The fork's
+  `neighbor_list_find_cell` doesn't. A rod's moving part is a universe fill at the level where fuel assemblies have their pin lattice, and
+  a universe fill never sets the lattice. A neutron leaving the core top or bottom through fuel and re-entering through a rod could
+  therefore keep the fuel's pin lattice.
+- **Not affected:** pin models without movable rods, and smeared models with or without them.
+- **Fix:** both Dockerfiles now add upstream's reset. Both hosts have run patched images since 2026-12-24 (`intel`, `intel-mpi`); the old ones
+  are kept as `intel-old-20261224` and `intel-mpi-old-20261224`. The installed images are the old ones recompiled with that one change.
+  The NVIDIA image has not been rebuilt.
+
+UNF startup core, pins:
+
+| | CPU | GPU before | GPU patched |
+|---|---|---|---|
+| Bank out | 1.03137 ± 0.00023 | 1.01936 ± 0.00017 | 1.03151 ± 0.00021 (one card and two) |
+| Bank in | 0.95482 | 0.94912 | 0.95421 ± 0.00043 |
+
+Independent check: the same rods with one geometry level fewer read 1.03135 ± 0.00023 on the *unpatched* build.
+
+On a depleted reactor-Pu core, bank out, the old build reads 1,052 ± 46 pcm below the patched one. Reaction rates per fission differ much less:
+U238 capture −0.9 %, Pu239 absorption −0.5 %, Pu240/Pu242/Am fission +0.8 to +1.0 %, conversion ratio −0.4 %, assembly power 2.5 % rms
+(`bench/coordreset_rates.py`).
+
+**Lesson:** the December benchmarks covered pins without rods and rods without pins, never both. A new build or geometry feature must
+match the CPU on the combination it will run (S0.5 in `CAMPAIGN2_TEST_PLAN.md`).
+
 ## Limits of the fork
 
 - Only track-length tallies work. Collision and analog estimators abort.
@@ -312,10 +341,20 @@ waiting for a card.
 4. **Check pin-level GPU depletion against CPU direct.** Hybrid accuracy has only been checked on the smeared core.
    The CPU run meant for this (jobq #31) was cancelled after 10 steps of its first cycle, so only those steps can
    be compared.
-5. **Time CPU hybrid at the `burnup` profile.** The CPU baseline above is direct mode with a cold start. A CPU with
-   hybrid tallies and warm starts would be faster, so the 7.7× is not a pure hardware comparison. On the smeared
-   core, one untrimmed B60 is *projected* to be about 3× faster than such a CPU run.
+5. **Time CPU hybrid: done 2026-12-24** (`bench/cpu_tricks*.py`). The campaign 2 depletion solve (breeder, pins + 5 zones, depleted,
+   trimmed 1e-4, hybrid tallies, warm start, 500k × (3 + 10)) takes 366–398 s on one 24-core compute2 node (44 threads) and
+   459–474 s on one B60. So most of the GPU's earlier lead came from the method, not the hardware. CPU active rates, particles/s:
+   16,300–17,900 with everything, 5,600 without trimming, 4,100 event-based, 1,020 with every rate tallied directly. Campaigns stay on the GPUs all the same: the CPU fans are loud (user, 2026-12-24).
+   Three seeds each: CPU − GPU = +15 ± 28 pcm; assembly-power scatter (rms) CPU–CPU 1.5 %, GPU–GPU 1.3 %, CPU–GPU 1.4 %, so one solve carries
+   about 1 % noise in assembly power. (n,2n) reads up to 1 % low on the CPU for several actinides, 2–3 σ; the 10⁸-history check in
+   item 6 found no such difference.
 6. **Explain Np237 (+1.3%).** The CPU hybrid run shows the same excess, so it comes from hybrid mode and not the GPU.
    GPU and CPU (n,2n) rates agree within 0.04 ± 0.2% at 10⁸ histories (`bench/n2n_check.py`).
 7. **Tally axial power on the GPU.** Splitting each axial zone into thinner cells would let a cell tally replace the CPU
    companion run. Untested; see "Possible future experiments" in `CAMPAIGN2_PLAN.md`.
+
+## Queue claim race (fixed in the code 2026-12-24)
+
+With two hosts, a `gpuq.py` worker that lost the race for a job deleted the winner's claim, then ran the job itself in the same
+directory. One copy failed with exit 2 (it could not overwrite the other's files) and the caller retried or fell back to the CPU. It hit 3 of
+about 3,500 jobs. Test: `tests/test_gpuq_claim.py`. Both workers were restarted on the fix that evening.

@@ -1,7 +1,7 @@
 # Campaign 2 plan (draft, 2026-12-23)
 
-Campaign 1 = jobq #65–71 (`camp_*`): seven missions, pins, five axial zones, GPU depletion, 8 cycles. Five are still
-running, so the numbers below cover finished cycles only (4–6 for most missions, 3 for the breeder, 0 for HALEU).
+Campaign 1 = jobq #65–71 (`camp_*`): seven missions, pins, five axial zones, GPU depletion, 8 cycles. The last
+three were stopped on 2026-12-24, so the numbers below cover finished cycles only (4–6 for most missions, 3 for the breeder, 0 for HALEU).
 Nothing here has been applied to a loadout or a running job. Tests and pass criteria: `CAMPAIGN2_TEST_PLAN.md`.
 
 ## What campaign 1 showed
@@ -10,9 +10,9 @@ Nothing here has been applied to a loadout or a running job. Tests and pass crit
 |---|---|---|---|
 | 1 | **Reload targets are too low for the transition cycles.** The bank comes out before the end of the cycle and the core finishes subcritical | Bank out at day 439 and 498 of 790 (weapons-Pu cycles 1, 2), 421 and 532 of 700 (breakeven 1, 2), 309 of 365 (UNF 1, 2; reactor-Pu 1). EOC k as low as 0.979. Shortfall shrinks in later cycles | Cause clear |
 | 2 | **HALEU reloads hit the 19.75 % enrichment cap** | Best k 1.0534 against 1.055 (once-through), 1.0519 against 1.060 (EG24); both runs stopped after cycle 0 | Cause clear |
-| 3 | **The pin model and the search model disagree, by mission and through the cycle** | BOC pin − search: −490 to −880 pcm (UNF, reactor-Pu), about −390 (HALEU), within about ±260 (breakeven, breeder, weapons-Pu). It drifts, e.g. −93 to −346 within weapons-Pu cycle 1. Cycle 0 has no correction, so UNF and reactor-Pu ran 500–900 pcm subcritical | **Cause unknown** |
-| 4 | **That offset changed sign.** The December CPU run of UNF, rods out, read +180 to +430 pcm | Trimming is unlikely to be the cause: breakeven without it read −150 to −200, about the same as with it. GPU vs CPU, rods in vs out and 90 % B-10 all changed together | **Cause unknown** |
-| 5 | **Conversion ratio is above Triplett** (T1.4 allows ±5 %) | Latest finished cycle: UNF 0.78 vs 0.72, breakeven 1.137 vs 1.06, weapons-Pu 1.065 vs 1.00; breeder 1.204 vs 1.23 passes. Still falling in some missions | Not studied |
+| 3 | **The pin model and the search model disagree, by mission and through the cycle** | BOC pin − search: −490 to −880 pcm (UNF, reactor-Pu), about −390 (HALEU), within about ±260 (breakeven, breeder, weapons-Pu). It drifts, e.g. −93 to −346 within weapons-Pu cycle 1. Cycle 0 has no correction, so UNF and reactor-Pu ran 500–900 pcm subcritical | **Cause found:** the GPU code bug (decision 13); fixed 2026-12-24 |
+| 4 | **That offset changed sign.** The December CPU run of UNF, rods out, read +180 to +430 pcm | Trimming is unlikely to be the cause: breakeven without it read −150 to −200, about the same as with it. GPU vs CPU, rods in vs out and 90 % B-10 all changed together | **Same bug.** CPU and patched GPU both give about +260 to +290 pcm |
+| 5 | **Conversion ratio is above Triplett** (T1.4 allows ±5 %) | Latest finished cycle: UNF 0.78 vs 0.72, breakeven 1.137 vs 1.06, weapons-Pu 1.065 vs 1.00; breeder 1.204 vs 1.23 passes. Still falling in some missions | Not studied. The GPU bug explains only about 0.4 % of it |
 
 Working: the stuck-rod margin (T3.6) is 2,700–4,700 pcm in every finished cycle against 1,000 required, so there is
 shutdown margin available to pay for higher reload targets.
@@ -79,19 +79,27 @@ So at Triplett's TRU content our breakeven and breeder drivers hold about 11 % l
 less. Breakeven's ratio may describe recycled equilibrium fuel rather than startup fuel; the paper doesn't say. Also from Table II: cycle
 lengths 12 / 23 / 23 / 26 months (UNF / breakeven / breeder / weapons-Pu); breeder burnup 103.2 average, 144.0 peak (we had 106.3 and 147).
 
-**Triplett's percentages need their denominator confirmed.** We treat them as TRU per heavy metal. If the paper means per fuel
-alloy (10 % Zr included), the TRU/HM is 11 % higher. Estimated bank-out BOC k (search slopes from campaign 1; ±several hundred
-pcm, and subject to issue 3):
+**Weight basis of Triplett's percentages (decided 2026-12-24: per alloy).** The paper only says "wt%". Both readings
+were run for all four cores with his fissile share matched: smeared model, all-fresh startup core, bank out
+(`runs/loading_check__prism_*_triplett_{hm,alloy}__gpu`). The equilibrium EOC column is k at the average fuel age of an
+equilibrium core at EOC (4 batches for UNF, 3 for the others), so it is an estimate. The pin model reads about 270 pcm higher.
 
-| Core | Triplett | TRU/HM used now | k if per heavy metal | k if per alloy |
-|---|---|---|---|---|
-| UNF recycle (inner) | 18.9 % | 20.2 % | 1.015 | 1.039 |
-| Breakeven | 21.1 % | 23.7 % | 1.006 | 1.028 |
-| Breeder | 20.9 % | 20.1 % | 1.040 | 1.068 |
-| Weapons-Pu | 18.3 % | 19.6 % | 1.012 | 1.040 |
+| Core | Basis | Startup k | Equilibrium EOC k, full power | Same, 86 % capacity factor | Startup k, bank in | Stuck-rod margin (need +1,000 pcm) |
+|---|---|---|---|---|---|---|
+| UNF recycle | heavy metal | 1.0735 | 0.9846 | 0.9962 | 0.9917 | −409 |
+| | alloy | 1.1378 | 1.0289 | 1.0423 | 1.0541 | −6,202 |
+| Breakeven | heavy metal | 1.0357 | 0.9633 | 0.9649 | 0.9511 | +2,900 |
+| | alloy | 1.1001 | 0.9917 | 0.9981 | 1.0150 | −3,140 |
+| Breeder | heavy metal | 1.1252 | 1.0238 | 1.0313 | 1.0456 | −5,820 |
+| | alloy | 1.1941 | 1.0628 | 1.0747 | 1.1115 | −11,381 |
+| Weapons-Pu | heavy metal | 1.0306 | 0.9701 | 0.9696 | 0.9471 | +3,649 |
+| | alloy | 1.0957 | 0.9944 | 0.9992 | 1.0100 | −2,693 |
 
-Equilibrium swings are about 1,700 pcm over 700 days (breakeven) and 2,650 pcm over 365 days (UNF). Per heavy metal, neither
-reaches its design length with bank to spare; per alloy, both roughly do.
+- Per heavy metal, only the breeder reaches its cycle length. Per alloy, UNF does too, and breakeven and weapons-Pu come within 600–800 pcm.
+- No per-alloy core can start all-fresh at Triplett's content: k stays above 1 with the bank fully in. The benchmarks need a weaker
+  startup loading that moves to Triplett's content with the reloads.
+- The breeder is about 9,000 pcm above breakeven at nearly the same content because it uses the `anl_hcr_driver` pin, not
+  `anl_sprism_driver`. That pin was our choice; review it before B3.
 
 ## Cooling time from decay heat
 
@@ -158,7 +166,7 @@ a model of it.
 
 1. **Settle the denominator of Triplett's Table II percentages.** The paper doesn't say; `loading_check` runs on both readings are under way.
 2. **Done: cause of the pin/search offset** (issues 3, 4). The GPU code didn't clear old position data on surface crossings. A patched build
-   agrees with the CPU (UNF startup core: +14 ± 31 pcm bank out, −61 ± 50 pcm bank in). Still to do: install it on both hosts.
+   agrees with the CPU (UNF startup core: +14 ± 31 pcm bank out, −61 ± 50 pcm bank in). Installed on both hosts 2026-12-24.
 3. **Loading checks** of each startup source in the breakeven layout at the fixed enrichment, HALEU included.
 4. **Runner changes:** fixed-enrichment reloads; end a cycle when the bank-out k reaches 1.002 instead of at a fixed length;
    the 5 kW cooling rule above; for HALEU, a fixed reload enrichment and possibly a mid-run layout change.

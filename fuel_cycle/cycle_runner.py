@@ -158,6 +158,9 @@ class CycleRunnerConfig:
     # Reload fissile search: each reload's driver TRU fraction is set so the
     # next cycle's BOEC k-eff hits k_target (T1.1); above k_max the run halts (T7.4)
     search_reload: bool = True
+    # Fixed-content reloads (campaign 2): every fresh driver at its zone's startup content, no search.  One
+    # search-model transport still records the next core's bank-out BOC k; k_target and k_max are not applied.
+    fixed_reload: bool = False
     k_target: float = 1.005
     k_max: float = 1.010
     search_profile: str = "quick"
@@ -630,6 +633,8 @@ class CycleRunner:
             "k_target": cfg.k_target,
             "k_max": cfg.k_max,
             "reload_mode": cfg.reload_mode,
+            "fixed_reload": bool(cfg.fixed_reload),
+            "driver_cycles": {t: cfg.batch.for_type(t).max_cycles_in_core for t in sorted(self._driver_types)},
             "shuffle": cfg.shuffle,
             "shuffle_screen": cfg.shuffle_screen if cfg.shuffle == "flatten" else None,
             "shuffle_screen_profile": cfg.shuffle_screen_profile if cfg.shuffle == "flatten" else None,
@@ -1498,6 +1503,17 @@ class CycleRunner:
             return k, k_unc
 
         bias = self._search_bias(state)
+        if cfg.fixed_reload:
+            k, k_unc = evaluate(1.0)
+            with open(Path(self._cycle_dir(cycle)) / "reload_search.json", "w") as f:
+                json.dump({"fixed": True, "x": 1.0, "k": k, "k_unc": k_unc, "bias": bias,
+                           "search_model": "smeared" if self._smeared_search else "same",
+                           "profile": (cfg.gpu_search_profile if cfg.search_backend == "gpu"
+                                       else cfg.search_profile),
+                           "warm_starts": n_warm, "backends": backends}, f, indent=2)
+            shutil.rmtree(search_root, ignore_errors=True)
+            print(f"  fixed-content reload: next BOC k, bank out = {k + bias:.5f} ± {k_unc:.5f}")
+            return 1.0, k
         target = cfg.k_target - bias
         if bias:
             print(f"  reload search on the smeared model: target {target:.5f} "
@@ -1898,6 +1914,12 @@ if __name__ == "__main__":
                     help="fresh DU matrix only; discard recovered U")
     ap.add_argument("--blanket-cycles", type=int, default=4,
                     help="blanket residence in cycles (default: 4)")
+    ap.add_argument("--driver-cycles", type=int,
+                    help="driver residence in cycles = number of batches (default: the loadout's "
+                         "fuel_cycle.driver_cycles, else 3)")
+    ap.add_argument("--fixed-reload", action=argparse.BooleanOptionalAction, default=None,
+                    help="reload every driver at its startup content, no k search; one transport records the next "
+                         "BOC k (default: the loadout's fuel_cycle.fixed_reload, else off)")
     ap.add_argument("--no-stop", action="store_true",
                     help="run all cycles even after equilibrium is detected")
     ap.add_argument("--no-search", action="store_true",
@@ -1999,6 +2021,9 @@ if __name__ == "__main__":
     # Mission settings: CLI flag, else the loadout's "fuel_cycle" block, else the built-in default
     mission = json.loads(Path(opts.loadout).read_text()).get("fuel_cycle", {})
     pick = lambda flag, key, default: flag if flag is not None else mission.get(key, default)
+    if (pick(opts.fixed_reload, "fixed_reload", False)
+            and pick(opts.reload_mode, "reload_mode", "tru") == "haleu_to_tru"):
+        ap.error("fixed_reload has no fixed content to use in reload mode haleu_to_tru (TRU + HALEU mix)")
     pin_level = opts.pins if opts.pins is not None else load_pin_level(opts.loadout)
     n_zones = opts.axial_zones or load_axial(opts.loadout).axial_zones
     shuffle = opts.shuffle or mission.get("shuffle", "in_place")
@@ -2036,7 +2061,8 @@ if __name__ == "__main__":
         cycle_length_days=opts.cycle_days,
         first_cycle_days=pick(opts.first_cycle_days, "first_cycle_days", None),
         profile=opts.profile,
-        batch=BatchConfig.prism_breeder(blanket_cycles=opts.blanket_cycles),
+        batch=BatchConfig.prism_breeder(blanket_cycles=opts.blanket_cycles,
+                                        driver_cycles=pick(opts.driver_cycles, "driver_cycles", 3)),
         nfrc=NFRCConfig(external_feed=pick(opts.external_feed, "external_feed", "reactor_grade"),
                         recycle_u=not opts.no_recycle_u),
         reload_mode=pick(opts.reload_mode, "reload_mode", "tru"),
@@ -2046,6 +2072,7 @@ if __name__ == "__main__":
         shuffle_screen_k_tol_pcm=pick(opts.shuffle_screen_k_tol_pcm, "shuffle_screen_k_tol_pcm", 300.0),
         enriched_u_feed=pick(opts.enriched_u_feed, "enriched_u_feed", "haleu"),
         search_reload=not opts.no_search,
+        fixed_reload=bool(pick(opts.fixed_reload, "fixed_reload", False)),
         k_target=pick(opts.k_target, "k_target", 1.005),
         k_max=pick(opts.k_max, "k_max", 1.010),
         max_step_days=opts.max_step_days,

@@ -279,10 +279,12 @@ def step(cs: list[dict], first: bool = False) -> dict:
         if len(free) < want:
             break                  # strict order, or one-card jobs would starve a two-card one
         use = free[:want]
-        if _claim(job, use) and start(job, use):
+        if not _claim(job, use):
+            continue               # another host got it first: its claim, not ours to remove
+        if start(job, use):
             busy.update({c["pci"]: job.name for c in use})
             log(f"start {job.parent.parent.name}/{job.name} on {_names(use)}")
-        elif (job / "claim").exists():
+        else:
             (job / "claim").unlink(missing_ok=True)
     return busy
 

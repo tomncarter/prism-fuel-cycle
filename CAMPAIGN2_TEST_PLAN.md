@@ -42,9 +42,9 @@ ratio was still changing by 1.9 % over its last three cycles, against the 1 % al
 
 | ID | Check | Method | Exit criterion |
 |---|---|---|---|
-| S0.1 | Basis of Triplett's percentages | Read Table II in the paper | Per heavy metal or per alloy, confirmed. The two differ by 11 % in TRU and about 2,200–2,800 pcm in startup k |
+| S0.1 | Basis of Triplett's percentages | Read Table II in the paper | **Decided 2026-12-24: per alloy.** The paper only says "wt%"; per heavy metal, UNF, breakeven and weapons-Pu can't reach their cycle length (table in `CAMPAIGN2_PLAN.md`). The two differ by 11 % in TRU and 6,400–6,900 pcm in startup k |
 | S0.2 | Pin/search offset | One UNF BOC core, 8 transports: pin and smeared × bank in and out × GPU and CPU | **Cause found 2026-12-24:** a missing reset in the GPU code. The patched build agrees with the CPU. True pin − smeared offset is about +260 to +290 pcm |
-| S0.5 | GPU build gate (new) | For every new GPU build or geometry feature: CPU and GPU k for pins + movable rods (bank in and out), pins alone, smeared + rods, and one depleted core with reaction rates | Every k within 3σ, with σ of the difference ≤ 35 pcm; no pin run starts on a build that hasn't passed |
+| S0.5 | GPU build gate (new) | For every new GPU build or geometry feature: CPU and GPU k for pins + movable rods (bank in and out), pins alone, smeared + rods, and one depleted core with reaction rates | Every k within 3σ, with σ of the difference ≤ 35 pcm; no pin run starts on a build that hasn't passed. **2026-12-24, patched build:** depleted breeder core (pins, 5 zones, 3 seeds per code) CPU − GPU = +15 ± 28 pcm, core-wide fission rates within about 0.1 %, assembly-power scatter the same between codes as between seeds. Fresh UNF with the bank in agrees (−61 pcm, GPU − CPU) but the GPU σ alone is 43 pcm, so it needs more histories to meet the 35 pcm limit |
 | S0.3 | Driver heavy-metal loading | Compare each pin design with Triplett's burnup, power and cycle length | T2.1 is expected to pass, or its deviation is accepted in writing |
 | S0.4 | GPU run profiles | Finish jobq #73, then repeat the chosen settings with 3 seeds | Spread between seeds agrees with the quoted σ; trimmed − full k within 50 pcm; inactive batches tested after a rod move |
 
@@ -114,7 +114,7 @@ Each change needs a unit test, plus the check below on a short smeared run.
 
 | ID | Change | Check |
 |---|---|---|
-| S1.1 | Reload at fixed enrichment, no k search | Every fresh driver is within 0.05 percentage points of its set value; T4.3 closes to 0.1 % |
+| S1.1 | Reload at fixed enrichment, no k search (built 2026-12-24 with unit tests, `fixed_reload`; also `driver_cycles`, 4 for the UNF benchmark; smeared run still to do) | Every fresh driver is within 0.05 percentage points of its set value; T4.3 closes to 0.1 % |
 | S1.2 | End the cycle when bank-out k − 2σ reaches 1.002 | The chosen end point, checked on the pin model, is ≥ 1.002 and within 100 pcm of it |
 | S1.3 | Release fuel by decay heat, turnaround and plant throughput | Release days match `bench/decay_heat_check.py`: 260 d for the UNF batch, 230 d for breakeven |
 | S1.4 | Correct the pin/search offset at every step, from cycle 0 | Every step's BOS k is within ±200 pcm of the rod target |

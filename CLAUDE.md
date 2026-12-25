@@ -137,6 +137,13 @@ gpu_prepare/queue/container/transport/convert, inject, rate_collapse, bos_write,
 cram_and_other) and `depletion_solves` (the same per transport). Before that date each non-final rod step's closing
 call re-wrote the next step's statepoint from the corrector and waited ~11 min for a throwaway axial companion.
 
+Fixed-content reloads (2026-12-24, campaign 2; `fuel_cycle.fixed_reload` or `--fixed-reload`, off by default): every fresh driver gets its
+zone's startup content (`tru`: recovered TRU first, external feed for the rest), no k search; one search-model transport records the next
+core's bank-out BOC k in `reload_search.json`; `k_target`/`k_max` are ignored. Not for `haleu_to_tru`. Driver batches:
+`fuel_cycle.driver_cycles` (default 3; Triplett's UNF core is 4, and campaign 1 wrongly ran it at 3). Don't change either in an existing run.
+Triplett benchmark loadouts `prism_<mission>_triplett_{hm,alloy}.json` (`bench/make_triplett_loadouts.py`): Table II contents read as wt% of
+heavy metal or of alloy, with his fissile share (`PU_VECTORS` `triplett_*`).
+
 Loading patterns (`fuel_cycle/shuffle.py`; `--shuffle` or `fuel_cycle.shuffle` in the loadout; run dir
 gets `__sh-<strategy>`): `in_place` (default, old behaviour), `out_in`, `low_leakage` (each zone's oldest
 batch on the zone edge, the rest as `flatten`), `flatten` (most reactive into the slots with the least
@@ -184,6 +191,8 @@ flux mode collapses a per-material multigroup flux with pointwise XS. Pure flux 
 cores** (2026-12-15, breakeven_k103 one cycle: U238 capture +9%, Pu239 production +33%, EOC k +1700 pcm;
 no URR self-shielding); hybrid (12 actinides' fission + (n,γ) tallied directly) matches direct within 0.3%.
 `FluxCollapseHelper` tallies `reactions` × `nuclides` — nuclides alone tally nothing.
+**GPU results with pins + movable rods from before 2026-12-24 are wrong** (k 300-1000 pcm low, all of campaign 1): the fork kept stale
+coordinate levels on surface crossings. Fixed in both Dockerfiles; both hosts' `intel`/`intel-mpi` tags are patched (`docs/GPU.md`).
 GPU status, benchmarks, limits and open items: `docs/GPU.md`.
 Strict GPU mode (`--gpu-strict` or `fuel_cycle.gpu_strict`, 2026-12-21; `gpu_transport.set_strict`, env
 `PRISM_GPU_STRICT=1`): no transport ever falls back to the CPU. `submit` waits for a worker heartbeat (up to 12 h),

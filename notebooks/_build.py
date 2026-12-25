@@ -11,7 +11,7 @@ Styler/DataFrame rendered to HTML.  It does not use nbconvert: nbclient 0.11 wai
 cell timeout whenever an ipywidgets Output (w.interact) carries a large plotly figure (hex maps;
 the kernel itself goes idle at once, so JupyterLab is unaffected), i.e. 20 min per such cell.
 
-Shared code lives in analysis/ (runs, timing, compare, maps, style, pins, breeding, tracker); keep notebook cells thin.
+Shared code lives in analysis/ (runs, timing, compare, maps, style, pins, breeding, tracker, rods, solid, placement); keep notebook cells thin.
 """
 from __future__ import annotations
 
@@ -1456,6 +1456,453 @@ peers = asm[(asm["assembly_type"] == me["assembly_type"]) & (asm["cycle_loaded"]
 print(f"{len(peers)} loaded together; burnup {peers['burnup_mwd_kg'].min():.1f}–{peers['burnup_mwd_kg'].max():.1f} MWd/kg, "
       f"this one ranks {list(peers['assembly']).index(A) + 1}")
 peers[["assembly", "cycles", "burnup_mwd_kg", "status", "slots"]].round(1).reset_index(drop=True)
+"""),
+]
+
+
+# --------------------------------------------------------------------------- 10
+NOTEBOOKS["10_axial_power_and_rods.ipynb"] = [
+("md", """
+# 10 — Axial power shape and control-rod withdrawal
+
+How the axial power shape moves as the control bank withdraws through a cycle.  The rods enter from
+the **top**: inserted, they push power towards the bottom of the core; as fuel burns, the bank
+withdraws to hold k and the power climbs back up.
+
+* **Bank insertion**: share of the active height covered by B4C (0 % = out).  The absorber tip is the
+  lower end of the B4C.
+* **Relative power**: each curve is divided by its own mean, so curves compare shape, not size.
+* **Axial offset**: (top half − bottom half) ÷ total power.  Negative = power sits low.
+* **Fz**: peak bin ÷ mean, over 20 bins.  The bins at the two ends of the fuel read high (probably neutrons
+  slowed down outside the core), so with the rods in, the peak can be the bottom bin, not mid-core.
+
+Each point is the transport at the start of a depletion step, at that step's bank position; the last
+one is the end-of-cycle solve.  Fuel burns while the rods move, so a cycle shows both effects
+together; steps where the bank stands still show burnup alone.
+"""),
+("code", SETUP + """
+from analysis import rods
+cat = rods.rod_runs()
+run_w = w.Dropdown(options=list(cat["run"]), description="run", layout=w.Layout(width="95%"))
+display(run_w)
+"""),
+("md", "Re-run from here after changing the run."),
+("code", """
+RUN = run_w.value
+prof = rods.profiles(RUN)
+sh = rods.shape(prof)
+CYCLES = sorted(prof["cycle"].unique().tolist())
+GROUPS = [(rods.GROUP_LABEL[g], g) for g in rods.GROUP_LABEL if g in set(prof["group"])]
+FULL = max(CYCLES, key=lambda c: (np.ptp(sh.loc[sh["cycle"] == c, "insertion"]), c))     # the longest withdrawal
+H = prof["height_cm"].iloc[0]
+RAMP = [[i / (len(style.SEQ_BLUE) - 1), c] for i, c in enumerate(style.SEQ_BLUE)]
+print(f"{RUN}: cycles {CYCLES[0]}–{CYCLES[-1]}, active height {H:.1f} cm")
+if rods.bank_suspect(RUN):
+    display(Markdown("**Bank positions in this run are off.** Its GPU solves predate the 2026-12-24 fix and read k "
+                     "300–1,000 pcm low, which biases the searches towards a bank withdrawn too far. The shapes are CPU "
+                     "transports at the positions shown, so shape against insertion still holds; the timing does not."))
+
+def pick(cycle, group):
+    return (prof[(prof["cycle"] == cycle) & (prof["group"] == group)],
+            sh[(sh["cycle"] == cycle) & (sh["group"] == group)].sort_values("step"))
+
+def cycle_slider(value=None):
+    return w.SelectionSlider(options=CYCLES, value=FULL if value is None else value, description="cycle")
+"""),
+("md", """
+## Watch the rods withdraw
+Press **Play** or drag the step slider.  Left: the absorber in the core.  Right: the axial power
+shape, with the first step dashed for reference and the absorber tip dotted.
+"""),
+("code", """
+def movie(cycle, group):
+    p, s = pick(cycle, group)
+    curves = {k: g for k, g in p.groupby("step")}
+    first = curves[s["step"].iloc[0]]
+    top, xmin, xmax = H / 2, 0.95 * p["power"].min(), 1.03 * p["power"].max()
+    blue = style.CATEGORICAL[0]
+
+    def traces(x):
+        c = curves[x.step]
+        return [go.Bar(x=["bank"], y=[x.insertion * H], base=[x.tip_cm], marker=dict(color=style.INK, line=dict(width=0)),
+                       showlegend=False, hovertemplate=f"{100 * x.insertion:.1f} % in, tip at {x.tip_cm:+.1f} cm<extra></extra>"),
+                go.Scatter(x=[xmin, xmax], y=[x.tip_cm] * 2, mode="lines", line=dict(color=style.INK, dash="dot", width=1.5),
+                           name="absorber tip", hoverinfo="skip"),
+                go.Scatter(x=c["power"], y=c["z_cm"], mode="lines+markers", line=dict(color=blue, width=3),
+                           marker=dict(color=blue, size=7), name="this step",
+                           hovertemplate="%{y:+.1f} cm: ×%{x:.3f}<extra></extra>")]
+
+    def title(x):
+        when = "end of cycle" if x.eoc else f"day {x.t_days:.0f}"
+        return (f"Cycle {cycle}, {when}: bank {100 * x.insertion:.0f} % in, "
+                f"axial offset {x.axial_offset_pct:+.1f} %, Fz {x.fz:.2f}")
+
+    rows = list(s.itertuples())
+    fig = make_subplots(rows=1, cols=2, column_widths=[0.12, 0.88], shared_yaxes=True, horizontal_spacing=0.03)
+    for k, t in enumerate(traces(rows[0])):
+        fig.add_trace(t, row=1, col=1 if k == 0 else 2)
+    fig.add_scatter(x=first["power"], y=first["z_cm"], mode="lines", line=dict(color=style.MUTED, dash="dash"),
+                    name="first step", hoverinfo="skip", row=1, col=2)
+    fig.frames = [go.Frame(name=str(x.step), data=traces(x), traces=[0, 1, 2], layout=dict(title=dict(text=title(x)))) for x in rows]
+    go_to = lambda ms: dict(mode="immediate", frame=dict(duration=ms, redraw=True), transition=dict(duration=0))
+    fig.update_layout(
+        title=title(rows[0]), height=620, margin=dict(b=130), bargap=0.2,
+        updatemenus=[dict(type="buttons", direction="left", x=0, y=-0.17, xanchor="left", yanchor="top", showactive=False,
+                          buttons=[dict(label="Play", method="animate", args=[None, {**go_to(700), "fromcurrent": True}]),
+                                   dict(label="Pause", method="animate", args=[[None], go_to(0)])])],
+        sliders=[dict(x=0.2, len=0.8, y=-0.13, yanchor="top", currentvalue=dict(visible=False),
+                      steps=[dict(label="EOC" if x.eoc else f"{x.t_days:.0f} d", method="animate", args=[[str(x.step)], go_to(0)])
+                             for x in rows])])
+    fig.update_yaxes(range=[-top, top])
+    fig.update_yaxes(title_text="height from core midplane (cm)", col=1)
+    fig.update_xaxes(range=[xmin, xmax], title_text="relative power (mean = 1)", col=2)
+    fig.show()
+
+w.interact(movie, cycle=cycle_slider(), group=w.Dropdown(options=GROUPS, description="fuel"));
+"""),
+("md", """
+## Every step on one chart
+One curve per step, darker = bank deeper in.  Diamonds mark the absorber tip on each curve.
+"""),
+("code", """
+def overlay(cycle, group):
+    import plotly.colors as pc
+    p, s = pick(cycle, group)
+    deepest = max(100 * s["insertion"].max(), 1.0)
+    fig = go.Figure()
+    for x in s.itertuples():
+        c = p[p["step"] == x.step]
+        color = pc.sample_colorscale(RAMP, [min(x.insertion * 100 / deepest, 1.0)])[0]
+        label = ("end of cycle" if x.eoc else f"day {x.t_days:.0f}") + f", bank {100 * x.insertion:.0f} % in"
+        fig.add_scatter(x=c["power"], y=c["z_cm"], mode="lines", line=dict(color=color, width=2), showlegend=False,
+                        hovertemplate=label + "<br>%{y:+.1f} cm: ×%{x:.3f}<extra></extra>")
+        if x.insertion > 0:
+            fig.add_scatter(x=[np.interp(x.tip_cm, c["z_cm"], c["power"])], y=[x.tip_cm], mode="markers", showlegend=False,
+                            marker=dict(symbol="diamond", color=color, size=11, line=dict(color=style.INK, width=1)),
+                            hovertemplate=label + "<br>tip at %{y:+.1f} cm<extra></extra>")
+    fig.add_scatter(x=[None], y=[None], mode="markers", showlegend=False, hoverinfo="skip",
+                    marker=dict(color=[0], cmin=0, cmax=deepest, colorscale=RAMP, showscale=True,
+                                colorbar=dict(title="bank<br>insertion (%)", thickness=14, outlinewidth=0)))
+    fig.update_layout(title=f"Cycle {cycle}: axial power shape at every step, {rods.GROUP_LABEL[group]}", height=580,
+                      xaxis_title="relative power (mean = 1)",
+                      yaxis=dict(title="height from core midplane (cm)", range=[-H / 2, H / 2]))
+    fig.show()
+
+w.interact(overlay, cycle=cycle_slider(), group=w.Dropdown(options=GROUPS, description="fuel"));
+"""),
+("md", """
+## The whole cycle at a glance
+Height against time, with the absorber tip drawn over it.  *Change* subtracts the first step: red =
+gained power share since then, blue = lost it.  Each step's starting shape is held until the next step.
+"""),
+("code", """
+def heat(cycle, group, show):
+    p, s = pick(cycle, group)
+    p, s = p[~p["eoc"]], s[~s["eoc"]]
+    grid = p.pivot(index="z_cm", columns="step", values="power")
+    days = p.groupby("step")[["t_days", "days"]].first()
+    edges = np.r_[days["t_days"], days["t_days"].iloc[-1] + days["days"].iloc[-1]]
+    dz = H / len(grid)
+    z = grid.to_numpy()
+    if show == "change":
+        z = z - z[:, :1]
+        lim = max(np.abs(z).max(), 0.01)
+        look = dict(colorscale=[[i / (len(style.DIVERGING) - 1), c] for i, c in enumerate(style.DIVERGING)], zmin=-lim, zmax=lim)
+        name, fmt = "change in<br>relative power", "%{z:+.3f}"
+    else:
+        look, name, fmt = dict(colorscale=RAMP), "relative<br>power", "×%{z:.3f}"
+    fig = go.Figure(go.Heatmap(x=edges, y=np.r_[grid.index - dz / 2, H / 2], z=z, **look,
+                               colorbar=dict(title=name, thickness=14, outlinewidth=0),
+                               hovertemplate="day %{x:.0f}, %{y:+.1f} cm: " + fmt + "<extra></extra>"))
+    tip = np.r_[s["tip_cm"], s["tip_cm"].iloc[-1]]
+    fig.add_scatter(x=edges, y=tip, mode="lines", line=dict(color=style.INK, width=3, shape="hv"), name="absorber tip",
+                    showlegend=True, hovertemplate="day %{x:.0f}: tip at %{y:+.1f} cm<extra></extra>")
+    fig.update_layout(title=f"Cycle {cycle}: axial power through the cycle, {rods.GROUP_LABEL[group]}", height=520,
+                      xaxis=dict(title="days into cycle", showgrid=False),
+                      yaxis=dict(title="height from core midplane (cm)", range=[-H / 2, H / 2], showgrid=False))
+    fig.show()
+
+w.interact(heat, cycle=cycle_slider(), group=w.Dropdown(options=GROUPS, description="fuel"),
+           show=w.ToggleButtons(options=[("relative power", "power"), ("change from first step", "change")], value="power", description="show"));
+"""),
+("md", """
+## Shape against bank position, every cycle
+Each line is one cycle, read left to right as the bank withdraws; darker = later cycle.  Points
+stacked at one insertion are steps where the bank did not move, so their spread is burnup and
+Monte Carlo noise.  In the smeared `cycle`-profile runs that noise is 1–2 % of axial offset; the
+pin-level `burnup` runs are several times smoother.
+"""),
+("code", """
+def against_bank(group):
+    s = sh[sh["group"] == group]
+    ramp = style.SEQ_BLUE[2:]
+    fig = make_subplots(rows=1, cols=2, subplot_titles=("axial offset (%)", "axial peaking factor Fz"), horizontal_spacing=0.1)
+    for i, c in enumerate(CYCLES):
+        d = s[s["cycle"] == c].sort_values("step")
+        color = ramp[round(i * (len(ramp) - 1) / max(len(CYCLES) - 1, 1))]
+        for col, y in ((1, "axial_offset_pct"), (2, "fz")):
+            fig.add_scatter(x=100 * d["insertion"], y=d[y], mode="lines+markers", name=f"cycle {c}", legendgroup=str(c),
+                            showlegend=col == 1, line=dict(color=color), marker=dict(color=color, size=7), customdata=d["t_days"],
+                            hovertemplate=f"cycle {c}, day %{{customdata:.0f}}<br>bank %{{x:.1f}} % in: %{{y:.2f}}<extra></extra>",
+                            row=1, col=col)
+    fig.update_xaxes(title_text="bank insertion (%), withdrawing →", autorange="reversed")
+    fig.update_layout(title=f"Power shape against bank insertion, {rods.GROUP_LABEL[group]}", height=500)
+    style.legend_below(fig, y=-0.2)
+    fig.show()
+
+w.interact(against_bank, group=w.Dropdown(options=GROUPS, description="fuel"));
+"""),
+("md", """
+## Next to the rods and away from them
+Drivers sharing a face with a control assembly against all the others.  The gap between the two is
+the rods' local effect, on top of the core-wide tilt.
+"""),
+("code", """
+NEAR = [("next_to_rod", style.CATEGORICAL[1]), ("away_from_rod", style.CATEGORICAL[0])]
+
+def local(cycle):
+    s = sh[(sh["cycle"] == cycle) & (sh["group"] == "drivers")].sort_values("step")
+    a, b = s.iloc[0], s.iloc[-1]
+    end = "end of cycle" if b["eoc"] else f"day {b['t_days']:.0f}"
+    fig = make_subplots(rows=1, cols=3, horizontal_spacing=0.08, subplot_titles=(
+        f"start, bank {100 * a['insertion']:.0f} % in", f"{end}, bank {100 * b['insertion']:.0f} % in", "axial offset (%)"))
+    for g, color in NEAR:
+        p, d = pick(cycle, g)
+        for col, step in ((1, a["step"]), (2, b["step"])):
+            c = p[p["step"] == step]
+            fig.add_scatter(x=c["power"], y=c["z_cm"], mode="lines", line=dict(color=color), name=rods.GROUP_LABEL[g], legendgroup=g,
+                            showlegend=col == 1, hovertemplate="%{y:+.1f} cm: ×%{x:.3f}<extra></extra>", row=1, col=col)
+        fig.add_scatter(x=d["t_days"], y=d["axial_offset_pct"], mode="lines+markers", line=dict(color=color), marker=dict(color=color),
+                        showlegend=False, customdata=100 * d["insertion"], row=1, col=3,
+                        hovertemplate="day %{x:.0f}, bank %{customdata:.0f} % in: %{y:+.1f} %<extra></extra>")
+    for col, x in ((1, a), (2, b)):
+        if x["insertion"] > 0:
+            fig.add_hline(x["tip_cm"], line=dict(color=style.INK, dash="dot", width=1.5), row=1, col=col)
+        fig.update_xaxes(title_text="relative power", range=[0, 1.05 * prof.loc[prof["group"].isin([g for g, _ in NEAR]), "power"].max()], row=1, col=col)
+        fig.update_yaxes(range=[-H / 2, H / 2], row=1, col=col)
+    fig.update_yaxes(title_text="height from core midplane (cm)", row=1, col=1)
+    fig.update_xaxes(title_text="days into cycle", row=1, col=3)
+    fig.update_layout(title=f"Cycle {cycle}: drivers next to and away from the rods (dotted = absorber tip)", height=520)
+    style.legend_below(fig, y=-0.18)
+    fig.show()
+
+if "next_to_rod" in set(prof["group"]):
+    w.interact(local, cycle=cycle_slider());
+else:
+    print("this run's loadout is not on disk, so the rod slots are unknown")
+"""),
+("md", "## Numbers, start and end of each cycle\nAll drivers."),
+("code", """
+def ends(d):
+    d = d.sort_values("step")
+    a, b = d.iloc[0], d.iloc[-1]
+    return pd.Series({"last day": b["t_days"], "bank start (%)": 100 * a["insertion"], "bank end (%)": 100 * b["insertion"],
+                      "axial offset start (%)": a["axial_offset_pct"], "axial offset end (%)": b["axial_offset_pct"],
+                      "Fz start": a["fz"], "Fz end": b["fz"],
+                      "peak start (cm)": a["peak_cm"], "peak end (cm)": b["peak_cm"]})
+
+table = pd.DataFrame({c: ends(d) for c, d in sh[sh["group"] == "drivers"].groupby("cycle")}).T.rename_axis("cycle").round(2)
+table
+"""),
+]
+
+
+# --------------------------------------------------------------------------- 11
+NOTEBOOKS["11_solid_core.ipynb"] = [
+("md", """
+# 11 — Solid 3-D core
+
+The core as solid hex prisms, coloured by power, burnup, plutonium, fissile change or minor actinides, with the
+control rods at their real height.  Cut a wedge out, slice it from the top, hide low values, hover for one cell's
+numbers, or press **Play** to run through every depletion step.
+
+Cells are the run's real resolution, nothing is interpolated: 20 heights for power, one value per depletion zone
+(5 in `z5` runs, 1 in smeared runs) for burnup and contents.
+"""),
+("code", SETUP + """
+import html as _html
+from IPython.display import HTML
+from analysis import solid
+cat = runs.list_runs(kinds=("cycle",))
+cat = cat[(cat["cycles_done"] > 0) & ~cat["run"].str.startswith("_")]
+cat = cat.sort_values(["axial_zones", "rods", "last_write"], ascending=False)
+run_w = w.Dropdown(options=list(cat["run"]), description="run", layout=w.Layout(width="95%"))
+display(run_w)
+"""),
+("md", "Re-run from here after changing the run.  Loading takes about 10–20 s."),
+("code", """
+page = solid.html(run_w.value)
+display(HTML(f'<div><iframe srcdoc="{_html.escape(page)}" style="width:100%;height:760px;border:1px solid #e4e4e4"></iframe></div>'))
+"""),
+("md", """
+To keep or send the same view as one file (opens in any browser, offline):
+`./run_openmc.sh python -m analysis.solid runs/<run>` → `figures/solid/<run>.html`
+"""),
+]
+
+
+# --------------------------------------------------------------------------- 12
+NOTEBOOKS["12_rod_placement_error.ipynb"] = [
+("md", """
+# 12 — Control-rod placement error
+
+Before each depletion step the runner searches for the bank position that should hold k-eff at 1.  The step's own
+transport then shows what k that position really gave.  The **placement error** is the difference, in pcm
+(100 pcm = 0.001 in k).  Positive = k too high = bank too far out.
+
+The error has two parts, which add up exactly:
+
+* **Search miss**: the search accepts a position once its k is within 100 pcm (or 2σ) of its target.
+* **Model offset**: the search uses a quicker model than the depletion.  The runner corrects for the usual difference;
+  this is what the correction missed, plus the random noise of both transports.
+
+Steps where the bank is **already fully out** and k still falls short are drawn grey and left out of the statistics:
+there the core has run out of reactivity, which is not a placement error.
+"""),
+("code", SETUP + """
+from analysis import placement, rods
+cat = placement.placement_runs()
+run_w = w.Dropdown(options=list(cat["run"]), description="run", layout=w.Layout(width="95%"))
+display(run_w)
+"""),
+("md", "Re-run from here after changing the run."),
+("code", """
+RUN = run_w.value
+st = placement.steps(RUN)
+held, out = st[st["held"]], st[~st["held"]]
+S, W, TOL = placement.summary(RUN), placement.worth(RUN), placement.TOLERANCE_PCM
+BLUE, ORANGE = style.CATEGORICAL[:2]
+if rods.bank_suspect(RUN):
+    display(Markdown("**Campaign 1 GPU run.** Its depletion k read 300–1,000 pcm low (fixed 2026-12-24), so this shows how well "
+                     "the runner hit *that* k, not the true one."))
+if S is None:
+    display(Markdown("No step in this run had the bank in control."))
+else:
+    cm = f" Typical distance from the right position: **{S['median_cm']:.1f} cm** (worst {S['worst_cm']:.1f} cm)." if W else ""
+    display(Markdown(f"**{S['within_pct']:.0f} % of {S['steps']} steps are within ±{TOL:.0f} pcm.** Mean error {S['mean_pcm']:+.0f} pcm, "
+                     f"scatter (1 SD) {S['sd_pcm']:.0f} pcm, worst {S['worst_pcm']:+.0f} pcm ({S['worst_at']}).{cm}"))
+
+def step_text(d):
+    return [f"cycle {r.cycle}, day {r.day:.0f}<br>bank {100 * r.insertion:.1f} % in ({r.status})<br>k = {r.k:.5f} ± {r.k_unc:.5f}" for r in d.itertuples()]
+
+def cycle_axis(fig, **kw):
+    starts = st.groupby("cycle")["run_day"].min()
+    for x in starts.iloc[1:]:
+        fig.add_vline(x, line=dict(color=style.GRID, width=1), layer="below", **kw)
+    fig.update_xaxes(title_text="cycle (ticks at each cycle's start)", tickvals=list(starts), ticktext=[str(c) for c in starts.index], showgrid=False, **kw)
+"""),
+("md", """
+## How far from k = 1, step by step
+Shaded = the ±200 pcm allowed by test T1.2.  Bars are 1σ of the step's transport.  Diamonds are the end of each
+cycle, where the bank still sits at the last step's position and the fuel has burned under it, so k sags.
+"""),
+("code", """
+def error_plot(show_out, show_eoc):
+    fig = go.Figure()
+    fig.add_hrect(-TOL, TOL, fillcolor=style.GRID, opacity=0.55, line_width=0, layer="below")
+    fig.add_hline(0, line=dict(color=style.INK, width=1))
+    def points(d, name, color, symbol="circle"):
+        fig.add_scatter(x=d["run_day"], y=d["error_pcm"], mode="markers", name=name, marker=dict(color=color, symbol=symbol, size=9),
+                        error_y=dict(array=d["error_sd"], color=color, thickness=1, width=0),
+                        text=step_text(d) if "status" in d else [f"end of cycle {c}<br>bank {100 * i:.1f} % in" for c, i in zip(d["cycle"], d["insertion"])],
+                        hovertemplate="<b>%{y:+.0f} pcm</b><br>%{text}<extra></extra>")
+    points(held, "bank holding k", BLUE)
+    if show_out and len(out):
+        points(out, "bank fully out (or in)", style.MUTED)
+    eoc = placement.end_of_cycle(RUN)
+    if show_eoc and len(eoc):
+        points(eoc, "end of cycle, bank not moved", ORANGE, "diamond")
+    cycle_axis(fig)
+    fig.update_layout(title="k-eff minus target at every step", height=520, yaxis_title="error (pcm)")
+    fig.show()
+
+w.interact(error_plot, show_out=w.Checkbox(value=False, description="show bank fully out"),
+           show_eoc=w.Checkbox(value=False, description="show end of cycle"));
+"""),
+("md", """
+## Where the error comes from
+The two parts of each step's error.  Points scattered evenly around zero are noise and tolerance; a run of points on one side
+is a correction that is off.
+"""),
+("code", """
+if len(held):
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, shared_yaxes="all", vertical_spacing=0.09,
+                        subplot_titles=("Search miss", "Model offset not corrected"))
+    for row, col, color in ((1, "search_pcm", BLUE), (2, "offset_pcm", ORANGE)):
+        fig.add_scatter(x=held["run_day"], y=held[col], mode="markers", marker=dict(color=color), showlegend=False, text=step_text(held),
+                        hovertemplate="<b>%{y:+.0f} pcm</b><br>%{text}<extra></extra>", row=row, col=1)
+        fig.add_hline(0, line=dict(color=style.INK, width=1), row=row, col=1)
+        fig.add_hline(held[col].mean(), line=dict(color=color, dash="dash"), row=row, col=1,
+                      annotation_text=f"mean {held[col].mean():+.0f}", annotation_font_color=style.INK)
+        cycle_axis(fig, row=row, col=1)
+    fig.update_xaxes(title_text="", row=1, col=1)
+    fig.update_yaxes(title_text="pcm")
+    fig.update_layout(title="The two parts of the error", height=620)
+    fig.show()
+    display(pd.DataFrame({"mean (pcm)": [S["search_mean"], S["offset_mean"], S["mean_pcm"]],
+                          "scatter, 1 SD (pcm)": [S["search_sd"], S["offset_sd"], S["sd_pcm"]]},
+                         index=["search miss", "model offset", "total"]).round(0).astype(int))
+    print(f"Random noise alone would scatter the model offset by about {S['noise_pcm']:.0f} pcm.")
+"""),
+("md", """
+## The same error in centimetres
+How far the absorber tip was from where it should have been.  Above zero = too far out.  Approximate: it uses one
+measured worth curve, scaled to the bank worth of the startup core, and ignores how worth changes with burnup.
+"""),
+("code", """
+cm = held.dropna(subset=["off_cm"])
+if W is None or cm.empty:
+    print("No bank worth on disk for this run's rods, so the error can't be put in cm.")
+else:
+    fig = go.Figure()
+    fig.add_hline(0, line=dict(color=style.INK, width=1))
+    fig.add_scatter(x=cm["run_day"], y=cm["off_cm"], mode="markers", marker=dict(color=BLUE), showlegend=False,
+                    customdata=cm["error_pcm"], text=step_text(cm),
+                    hovertemplate="<b>%{y:+.1f} cm</b> (%{customdata:+.0f} pcm)<br>%{text}<extra></extra>")
+    cycle_axis(fig)
+    fig.update_layout(title="Bank tip distance from the right position", height=440, yaxis_title="cm, + = too far out")
+    fig.show()
+    print(f"Bank worth {W['pcm']:.0f} pcm, B-10 {100 * W['b10']:.0f} % ({W['source']})"
+          + ("" if W["own"] else "; no check for this loadout with these rods, so the breakeven core's worth is used"))
+    if len(cm) < len(held):
+        print(f"{len(held) - len(cm)} steps left out: the bank had no travel left to correct them.")
+"""),
+("md", "## Does it depend on where in the cycle?\nRed = k too high, blue = too low; blank = bank not in control.  A column of one colour is a repeating error."),
+("code", """
+if len(held):
+    grid = held.pivot(index="cycle", columns="step", values="error_pcm")
+    lim = max(TOL, float(np.nanmax(np.abs(grid.to_numpy()))))
+    scale = [[i / (len(style.DIVERGING) - 1), c] for i, c in enumerate(style.DIVERGING)]
+    fig = go.Figure(go.Heatmap(z=grid, x=grid.columns, y=grid.index, zmin=-lim, zmax=lim, colorscale=scale, xgap=2, ygap=2,
+                               texttemplate="%{z:+.0f}", colorbar=dict(title="pcm", thickness=14, outlinewidth=0),
+                               hovertemplate="cycle %{y}, step %{x}: %{z:+.0f} pcm<extra></extra>"))
+    fig.update_xaxes(title_text="step in cycle", dtick=1, showgrid=False)
+    fig.update_yaxes(title_text="cycle", dtick=1, autorange="reversed", showgrid=False)
+    fig.update_layout(title="Error by cycle and step (pcm)", height=220 + 42 * len(grid))
+    fig.show()
+"""),
+("md", """
+## All runs
+Dot = mean error, bar = scatter (1 SD) over the steps where the bank held k.  Pin-level GPU runs from before the 2026-12-24
+fix are marked: their k itself was wrong.
+"""),
+("code", """
+every = pd.DataFrame([s for r in cat["run"] if (s := placement.summary(r)) and s["steps"] >= 5])
+every["before_fix"] = [rods.bank_suspect(r) for r in every["run"]]
+every = every.sort_values("rms_pcm", ascending=False)
+short = [r.replace("__cycles", "").replace("__sh-low_leakage", "").replace("__rods", "").replace("_k103_rods", "").replace("prism_", "") for r in every["run"]]
+fig = go.Figure()
+fig.add_vrect(-TOL, TOL, fillcolor=style.GRID, opacity=0.55, line_width=0, layer="below")
+for flag, name, color in ((False, "k sound", BLUE), (True, "GPU k before the fix", ORANGE)):
+    m = (every["before_fix"] == flag).to_numpy()
+    fig.add_scatter(x=every["mean_pcm"][m], y=np.array(short)[m], mode="markers", name=name, marker=dict(color=color, size=10),
+                    error_x=dict(array=every["sd_pcm"][m], color=color, thickness=2, width=0),
+                    customdata=every[["run", "steps", "within_pct"]][m],
+                    hovertemplate="%{customdata[0]}<br><b>%{x:+.0f} pcm</b> mean, %{customdata[2]:.0f} % of %{customdata[1]} steps within ±200<extra></extra>")
+fig.update_yaxes(categoryorder="array", categoryarray=short, automargin=True)
+fig.update_layout(title="Mean placement error and scatter per run", xaxis_title="error (pcm)", height=200 + 30 * len(every))
+fig.show()
+every[["run", "steps", "bank_out", "mean_pcm", "sd_pcm", "rms_pcm", "within_pct", "worst_pcm", "search_mean", "offset_mean", "median_cm", "before_fix"]].round(1).reset_index(drop=True)
 """),
 ]
 

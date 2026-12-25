@@ -54,6 +54,10 @@ shutdown margin available to pay for higher reload targets.
 20. (2026-12-25) B1's TRU is cut by 0.35 wt% of alloy, to 18.55 inner / 22.35 outer, and keeps 365 days.
 21. (2026-12-25) B4 and E3 are one run (`prism_c2_b4_weapons_pu`): same fuel, layout, content and cycle length. It is judged on both tables' criteria.
 22. (2026-12-25) E4 starts in the HALEU layout, without internal blankets, at 16.5 % U-235. It may never reach zero makeup; report the trend.
+23. (2026-12-25) E1 and E2 search each reload's TRU content for a rods-out BOC k of 1.04, recovered TRU first, instead of a fixed 21.1 wt%. At 21.1 wt% E1's
+   startup core is subcritical (k 0.952) and E2's equilibrium cycle would be about 220 days, below the 260-day limit.
+24. (2026-12-25) B2 and B3 stay separate runs. They now share layout and driver pin and differ by 0.2 wt% TRU, so as they stand they can't give both of Triplett's
+   conversion ratios (1.06 and 1.23). Each is to be modified separately during its campaign; every change starts a new run directory.
 
 ## What the decisions imply
 

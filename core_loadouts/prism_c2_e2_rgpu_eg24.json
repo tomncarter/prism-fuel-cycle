@@ -1,6 +1,6 @@
 {
     "name": "prism_c2_e2_rgpu_eg24",
-    "description": "Campaign 2: Reactor-grade Pu to EG24, breakeven layout. Reload TRU 21.1/21.1 wt% of alloy (inner/outer), reactor_grade. Copy of prism_breakeven_triplett_alloy.",
+    "description": "Campaign 2: Reactor-grade Pu to EG24, breakeven layout. Reloads searched for bank-out k = 1.04, recovered TRU first; feed reactor_grade. Copy of prism_breakeven_triplett_alloy.",
     "source": "Triplett, Loewen & Dooies, Nucl. Technol. 178 (2012) 186, Tables II-III; rod/GEM/source/notch positions from Fig. 8",
     "cycle_length_days": 700,
     "active_height_cm": 106.7,
@@ -143,7 +143,7 @@
         "inner_fuel": {
             "universe": "u_inner_fuel",
             "fuel_params": {
-                "pu_hm_frac": 0.233145,
+                "pu_hm_frac": 0.234544,
                 "ma_tru_frac": 0.0,
                 "zr_frac": 0.1,
                 "pu_vector": "reactor_grade"
@@ -152,7 +152,7 @@
         "outer_fuel": {
             "universe": "u_outer_fuel",
             "fuel_params": {
-                "pu_hm_frac": 0.233145,
+                "pu_hm_frac": 0.234544,
                 "ma_tru_frac": 0.0,
                 "zr_frac": 0.1,
                 "pu_vector": "reactor_grade"
@@ -218,21 +218,31 @@
         "reaction_rate_mode": "flux",
         "gpu_trim_eps": 0.0001,
         "gpu_strict": true,
-        "fixed_reload": true,
+        "fixed_reload": false,
         "driver_cycles": 3,
         "cooling_heat_kw": 5.0,
         "turnaround_days": 45,
         "plant_t_per_year": 100,
         "min_cycle_days": 260,
-        "reload_tru_frac": {
-            "inner_fuel": 0.233145,
-            "outer_fuel": 0.233145
-        },
         "end_on_k": true,
+        "gpu_search_profile": "gpu_search_500k",
+        "warm_inactive": 8,
         "gpu_trim_searches": true,
         "gpu_deplete_warm_inactive": 3,
-        "gpu_first_active": 65
+        "gpu_first_active": 65,
+        "k_target": 1.04,
+        "k_max": 1.05
+    },
+    "startup_base": {
+        "inner_fuel": 0.233145,
+        "outer_fuel": 0.233145
     },
     "pin_level": true,
-    "axial_zones": 5
+    "axial_zones": 5,
+    "startup_content": {
+        "scale": 1.006,
+        "k_out": 1.05111,
+        "k_stuck_max": 1.0584772177093829,
+        "margin_pcm": 1662.1765872007293
+    }
 }

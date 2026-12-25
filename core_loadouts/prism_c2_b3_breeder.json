@@ -143,7 +143,7 @@
         "inner_fuel": {
             "universe": "u_inner_fuel",
             "fuel_params": {
-                "pu_hm_frac": 0.230996,
+                "pu_hm_frac": 0.216143,
                 "ma_tru_frac": 0.0,
                 "zr_frac": 0.1,
                 "pu_vector": "triplett_breeder"
@@ -152,7 +152,7 @@
         "outer_fuel": {
             "universe": "u_outer_fuel",
             "fuel_params": {
-                "pu_hm_frac": 0.230996,
+                "pu_hm_frac": 0.216143,
                 "ma_tru_frac": 0.0,
                 "zr_frac": 0.1,
                 "pu_vector": "triplett_breeder"
@@ -229,10 +229,18 @@
             "outer_fuel": 0.230996
         },
         "end_on_k": true,
+        "gpu_search_profile": "gpu_search_500k",
+        "warm_inactive": 8,
         "gpu_trim_searches": true,
         "gpu_deplete_warm_inactive": 3,
         "gpu_first_active": 65
     },
     "pin_level": true,
-    "axial_zones": 5
+    "axial_zones": 5,
+    "startup_content": {
+        "scale": 0.9357,
+        "k_out": 1.05165,
+        "k_stuck_max": 1.0605008649219763,
+        "margin_pcm": 1793.603289969255
+    }
 }

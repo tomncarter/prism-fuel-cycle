@@ -53,6 +53,10 @@ RUN_PROFILES = {
     # warm-started points run 5 + 6 batches.  ~1.5M active histories, ~55 pcm.  Transport only.
     "gpu_search": dict(particles=250_000, batches=26, inactive=20,
                        timesteps=[5, 25, 60, 90, 90, 90]),
+    # Campaign 2 searches (loadout key gpu_search_profile): warm 8 + 6 batches, 3M active histories, ~50 pcm.  8 inactive
+    # because a full bank movement still reads 159 +- 32 pcm low after 4 (71 +- 32 after 8; bench/gate_checks.py).
+    "gpu_search_500k": dict(particles=500_000, batches=26, inactive=20,
+                            timesteps=[5, 25, 60, 90, 90, 90]),
     # Loading-pattern screening (cycle_runner flatten): one transport per candidate pattern with
     # a per-assembly fission tally; 2M active histories ≈ 1-2 % per driver assembly, ~1 % per
     # 120° symmetry group, against peak differences of ~10 % between patterns.  Transport only.

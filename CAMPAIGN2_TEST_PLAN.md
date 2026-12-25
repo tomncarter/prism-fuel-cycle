@@ -7,11 +7,11 @@ What campaign 2 has to demonstrate, the runs that demonstrate it, and what count
 
 | Item | State | Evidence or next step |
 |---|---|---|
-| GPU code | **Fixed on both hosts,** agrees with the CPU. Three short runs left to meet the gate's precision | S0.5 |
+| GPU code | **Fixed on both hosts,** agrees with the CPU; gate closed | S0.5 |
 | Triplett's percentages | **Decided:** wt% of fuel alloy | S0.1 |
-| Batch settings | **Agreed**, except one test after a rod move | S0.4 |
+| Batch settings | **Agreed** and in the loadouts; searches use 8 inactive batches after the rod-move test | S0.4 |
 | Driver pins and mass | **Decided 2026-12-25:** `anl_abr_driver` for B1, `anl_sprism_driver` for the rest; shorter cycles accepted | S0.3 |
-| Startup cores | **Running:** content searches, jobq #94–100 (`bench/startup_content.py`) | S0.6 |
+| Startup cores | **Contents set 2026-12-25**; loading checks running (`c2load_*`) | S0.6, stage 2 |
 | Equilibrium shutdown margin, UNF and breeder | **Decided 2026-12-25:** 37 × 2.10 cm rod pins everywhere, B1 TRU cut by 0.35 wt%; the breeder's standard pin brings it within the limit | S0.6 |
 | Runner changes | All built and unit-tested; low-statistics trial running, GPU checks to do | Stage 1 |
 | Loading checks, rehearsals | Not started | Stages 2 and 3 |
@@ -45,18 +45,20 @@ where S0.6 requires it. Every transport gets a new recorded seed.
 
 Loadouts: `prism_c2_*.json` (`bench/make_campaign2_loadouts.py`). B4 and E3 are the same simulation, so one run
 (`prism_c2_b4_weapons_pu`) counts for both (user, 2026-12-25): eight runs in all.
+**B2 and B3 are nearly the same input today** (same layout and pin, 0.2 wt% apart). Triplett lists the same assembly counts for both. They stay separate
+runs, each modified on its own during its campaign (decision 24); until then expect the same conversion ratio from both.
 
 **Startup fuels → EG24:** our tests. Each must reach reloads made only of recovered TRU and uranium.
 
 | Run | Startup fuel | Layout | Fuel content to try first (wt% of alloy) | Design cycle |
 |---|---|---|---|---|
-| E1 LWR UNF → EG24 | LWR UNF TRU | Breakeven | 21.1 % TRU | 700 d |
-| E2 Reactor-Pu → EG24 | Reactor-grade Pu | Breakeven | 21.1 % TRU | 700 d |
+| E1 LWR UNF → EG24 | LWR UNF TRU | Breakeven | Startup: S0.6 search. Reloads: recovered TRU first, content searched for bank-out k = 1.04 | 700 d |
+| E2 Reactor-Pu → EG24 | Reactor-grade Pu | Breakeven | As E1 | 700 d |
 | E3 Weapons-Pu → EG24 (B4's run) | Weapons-grade Pu | Breakeven | 18.3 % TRU | 790 d |
 | E4 HALEU → EG24 | HALEU | Current HALEU layout, no internal blankets | 16.5 % U-235 startup; reloads: recovered TRU, plus HALEU to bank-out k = 1.05, U-235 ≤ 19.75 % | Result |
 
 E1 and E2 use our own fuel mixes, which hold less fissile Pu than Triplett's (0.558 and 0.669 of TRU, against about 0.597 and 0.748). The same
-percentage is therefore a weaker core. Stage 2 sets the final content.
+percentage is therefore a weaker core, so their reload content is searched instead of fixed (user, 2026-12-25; decision 23).
 
 **Length:** up to 12 cycles, ending early once T7.3 and T7.5 pass. A weaker startup core may lengthen the approach to equilibrium.
 
@@ -68,8 +70,8 @@ percentage is therefore a weaker core. Stage 2 sets the final content.
 | S0.2 | Pin/search offset | Cause known, CPU and GPU agree | **Closed:** GPU code bug, fixed |
 | S0.3 | Driver pin and heavy-metal mass | A pin chosen for each core; T2.1 expected to pass, or its deviation accepted in writing | **Decided 2026-12-25;** jobq #87–89 still finishing |
 | S0.4 | GPU run profiles | Seed-to-seed spread agrees with the quoted σ; trimmed − full k within 50 pcm; inactive batches tested after a rod move | **Mostly done** |
-| S0.5 | GPU build gate, for every new GPU build or geometry feature | CPU and GPU k within 3σ, with σ of the difference ≤ 35 pcm, for the five cases below | **Agrees everywhere tested;** three short runs left |
-| S0.6 | Startup content (new) | Each core's startup content passes stage 2, and its equilibrium BOC k is within the stuck-rod limit | **Not started** |
+| S0.5 | GPU build gate, for every new GPU build or geometry feature | CPU and GPU k within 3σ, with σ of the difference ≤ 35 pcm, for the five cases below | **Closed 2026-12-25 (jobq #101):** GPU − CPU −22 ± 24, −4 ± 33, −4 ± 26, −18 ± 32 pcm |
+| S0.6 | Startup content (new) | Each core's startup content passes stage 2, and its equilibrium BOC k is within the stuck-rod limit | **Contents set;** loading checks running |
 
 ### S0.1: weight basis
 
@@ -160,6 +162,19 @@ about 102 to 130 MWd/kg, further from Triplett's 87.5. **Alternative for UNF:** 
 scaled from the difference between the per-HM and per-alloy cores), which departs slightly from the fixed content. Not decided.
 Weapons-Pu was not run (it already fits).
 
+**Startup contents (2026-12-25, `bench/startup_content.py`, jobq #94–108), written into the loadouts.** Fresh core, smeared, 37 × 2.10 cm rods. The last column takes
+off 280 pcm for the pin/search offset and 2σ; T3.6 needs 1,000 pcm. Boron loss with age (1,500 pcm assumed) is not included and would leave every core but HALEU short.
+
+| Core | Startup TRU, atom fraction of heavy metal | Against the reload content | Bank-out k | Highest k that keeps the margin | Margin left |
+|---|---|---|---|---|---|
+| B1 | 0.184 / 0.221 | 89.7 % | 1.061 | 1.069 | 1,319 pcm |
+| B2 | 0.216 | 92.5 % | 1.052 | 1.061 | 1,236 |
+| B3 | 0.216 | 93.6 % | 1.052 | 1.061 | 1,343 |
+| B4 | 0.189 | 93.5 % | 1.054 | 1.060 | 1,191 |
+| B5, E4 | 16.5 % U-235 | same | 1.053 | 1.079 | 2,878 |
+| E1 | 0.275 | reloads searched | 1.047 | 1.052 | 1,104 |
+| E2 | 0.235 | reloads searched | 1.051 | 1.058 | 1,281 |
+
 ### S0.4: run profiles
 
 1M particles per batch gives the best GPU throughput for searches, but a search needs few histories:
@@ -192,7 +207,7 @@ and 1M × (3 + 5) both take about 455 s, against 506 s today.
 
 | Use | Setting | σ(k) | Status |
 |---|---|---|---|
-| Rod search, warm | 500k × (4 + 6) | ~49 pcm | Batch size agreed; inactive count untested after a rod move |
+| Rod search, warm | 500k × (8 + 6), `gpu_search_500k` | ~49 pcm | In the loadouts since 2026-12-25. 8 inactive, not 4: after a full bank movement k reads −159 ± 32 pcm with 4 and −71 ± 32 with 8 (jobq #101) |
 | Depletion solve, warm | 500k × (3 + 10) | ~38 pcm | Agreed 2026-12-24; about 10 % faster than today |
 | First solve of a cycle, cold | 500k × (20 + 65) | ~15 pcm | Agreed 2026-12-24; about 47 min against 14.5 |
 | Search model at that same rod position, warm | 500k × (4 + 65) | ~15 pcm | Agreed 2026-12-24; needed for the offset, see above |

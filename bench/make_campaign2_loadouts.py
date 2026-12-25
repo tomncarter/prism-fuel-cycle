@@ -23,8 +23,9 @@ RUNS = {
 }
 ROD = {"pins": 37, "pin_od_cm": 2.10, "b10_atom_frac": 0.9}
 ROD_NOTE = "37 x 2.10 cm B4C pins, 90 % B-10 (assumed design, chosen 2026-12-25; bench/rod_pins.py). Moved by the rod programme."
-COMMON = dict(end_on_k=True, gpu_trim_searches=True, gpu_deplete_warm_inactive=3, gpu_first_active=65,
+COMMON = dict(end_on_k=True, gpu_search_profile="gpu_search_500k", warm_inactive=8, gpu_trim_searches=True, gpu_deplete_warm_inactive=3, gpu_first_active=65,
               search_backend="gpu", depletion_backend="gpu", reaction_rate_mode="flux", gpu_trim_eps=1e-4, gpu_strict=True, fixed_reload=True)
+SEARCHED = {"e1_unf_eg24", "e2_rgpu_eg24"}      # reload content searched for bank-out k = 1.04, recovered TRU first (user, 2026-12-25)
 RECYCLE = dict(cooling_heat_kw=5.0, turnaround_days=45, plant_t_per_year=100, min_cycle_days=260)
 mean_a = lambda v: sum(x * od.atomic_mass(n) for n, x in _normalize(v).items())
 
@@ -39,14 +40,22 @@ def save(d):
 def main():
     for name, (src, pin, vec, wi, wo, what) in RUNS.items():
         d = copy.deepcopy(json.load(open(f"core_loadouts/{src}.json"))); d["name"] = f"prism_c2_{name}"; d["pin_design"] = pin
-        d["description"] = f"Campaign 2: {what}. Reload TRU {wi}/{wo} wt% of alloy (inner/outer), {vec}. Copy of {src}."
+        d["description"] = f"Campaign 2: {what}. " + (
+            f"Reloads searched for bank-out k = 1.04, recovered TRU first; feed {vec}." if name in SEARCHED else
+            f"Reload TRU {wi}/{wo} wt% of alloy (inner/outer), {vec}.") + f" Copy of {src}."
         frac = {}
         for t, w in (("inner_fuel", wi), ("outer_fuel", wo)):
             fp = d["assembly_types"][t]["fuel_params"]; assert "pin_design" not in fp
             f = w / 100 / (1 - fp["zr_frac"])
             tru, u = f / mean_a(PU_VECTORS[vec]), (1 - f) / mean_a(resolve_u_vector(fp.get("u_vector", "u238")))
             fp["pu_hm_frac"] = frac[t] = round(tru / (tru + u), 6); fp["pu_vector"] = vec
-        d["fuel_cycle"].update(RECYCLE, external_feed=vec, reload_tru_frac=frac); save(d)
+        d["fuel_cycle"].update(RECYCLE, external_feed=vec, reload_tru_frac=frac)
+        if name in SEARCHED:                       # startup_base: what bench/startup_content.py scales
+            d["fuel_cycle"].pop("reload_tru_frac"); d["startup_base"] = frac
+        save(d)
+        if name in SEARCHED:
+            d["fuel_cycle"].update(fixed_reload=False, k_target=1.04, k_max=1.05)
+            Path(f"core_loadouts/{d['name']}.json").write_text(json.dumps(d, indent=4) + "\n")
     d = json.load(open("core_loadouts/prism_haleu165_rods.json")); d["name"] = "prism_c2_b5_haleu_once"
     d["description"] = "Campaign 2: HALEU once-through at a fixed 16.5 % U-235, guidepost for Kemmerer Unit 1. Copy of prism_haleu165_rods."
     d["fuel_cycle"]["driver_cycles"] = 3; save(d)

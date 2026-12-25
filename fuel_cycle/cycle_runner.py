@@ -2187,14 +2187,16 @@ if __name__ == "__main__":
     ap.add_argument("--warm-start", action=argparse.BooleanOptionalAction, default=True,
                     help="start each search transport from the previous one's fission source when "
                          "it was the same core, with --warm-inactive inactive batches (default: on)")
-    ap.add_argument("--warm-inactive", type=int, default=5,
-                    help="inactive batches of a warm-started search transport (default: 5)")
+    ap.add_argument("--warm-inactive", type=int,
+                    help="inactive batches of a warm-started search transport (default: the loadout's "
+                         "fuel_cycle.warm_inactive, else 5)")
     ap.add_argument("--search-backend", choices=("cpu", "gpu"),
                     help="where search transports run: this container (cpu) or the GPU worker "
                          "gpuq.py (gpu, falls back to cpu) (default: the loadout's "
                          "fuel_cycle.search_backend, else cpu)")
-    ap.add_argument("--gpu-search-profile", choices=RUN_PROFILES, default="gpu_search",
-                    help="transport statistics for GPU search solves (default: gpu_search)")
+    ap.add_argument("--gpu-search-profile", choices=RUN_PROFILES,
+                    help="transport statistics for GPU search solves (default: the loadout's "
+                         "fuel_cycle.gpu_search_profile, else gpu_search)")
     ap.add_argument("--gpu-cards", type=int, default=1,
                     help="GPUs per GPU transport, one MPI rank each (default: 1)")
     ap.add_argument("--reaction-rate-mode", choices=("direct", "flux"),
@@ -2335,9 +2337,9 @@ if __name__ == "__main__":
         search_profile=opts.search_profile,
         search_model=opts.search_model,
         search_warm_start=opts.warm_start,
-        warm_inactive=opts.warm_inactive,
+        warm_inactive=pick(opts.warm_inactive, "warm_inactive", 5),
         search_backend=pick(opts.search_backend, "search_backend", "cpu"),
-        gpu_search_profile=opts.gpu_search_profile,
+        gpu_search_profile=pick(opts.gpu_search_profile, "gpu_search_profile", "gpu_search"),
         gpu_cards=opts.gpu_cards,
         pin_level=pin_level,
         axial_zones=n_zones,

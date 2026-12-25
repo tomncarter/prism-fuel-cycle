@@ -195,6 +195,8 @@
         "shuffle": "low_leakage",
         "driver_cycles": 3,
         "end_on_k": true,
+        "gpu_search_profile": "gpu_search_500k",
+        "warm_inactive": 8,
         "gpu_trim_searches": true,
         "gpu_deplete_warm_inactive": 3,
         "gpu_first_active": 65,

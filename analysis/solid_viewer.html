@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core viewer</title>
+<style>
+:root { --ink:#1f1f1f; --muted:#6b6b6b; --grid:#e4e4e4; --surface:#fff; --accent:#257de0; color-scheme:light; }
+* { box-sizing:border-box; }
+html,body { height:100%; margin:0; }
+body { display:grid; grid-template-columns:270px minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; font:13px/1.45 Inter,Helvetica,Arial,sans-serif; color:var(--ink); background:var(--surface); }
+#panel { grid-row:1/3; overflow:auto; padding:16px; border-right:1px solid var(--grid); }
+#stage { position:relative; min-width:0; min-height:0; }
+canvas { position:absolute; inset:0; width:100%; height:100%; touch-action:none; cursor:grab; }
+#time { display:flex; gap:12px; align-items:center; padding:10px 16px; border-top:1px solid var(--grid); }
+#time input { flex:1; min-width:60px; }
+h1 { font-size:15px; margin:0 0 2px; }
+.muted { color:var(--muted); } .small { font-size:12px; overflow-wrap:anywhere; }
+label.field { display:block; margin-top:14px; font-weight:600; }
+label.field output { float:right; font-weight:400; color:var(--muted); }
+select,input[type=range] { width:100%; margin:4px 0 0; accent-color:var(--accent); }
+select,button { font:inherit; color:inherit; background:var(--surface); border:1px solid #c9c9c9; border-radius:6px; padding:5px 10px; }
+button { cursor:pointer; } button:hover { background:#f4f4f4; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+fieldset { border:0; padding:0; margin:14px 0 0; } legend { font-weight:600; padding:0; }
+fieldset label { display:block; margin-top:3px; }
+#bar { height:12px; border-radius:3px; margin-top:12px; } #ends { display:flex; justify-content:space-between; color:var(--muted); }
+#notes p { margin:14px 0 0; padding:8px 10px; background:#fff4dc; border-radius:6px; font-size:12px; }
+#tip { position:absolute; pointer-events:none; background:var(--surface); border:1px solid #c9c9c9; border-radius:6px; padding:8px 10px; box-shadow:0 2px 8px #0002; display:none; max-width:290px; font-size:12px; }
+#tip b { font-size:14px; } #tip table { border-spacing:0; margin-top:4px; color:var(--muted); } #tip td+td { text-align:right; padding-left:14px; }
+#when { position:absolute; left:16px; top:14px; font-size:15px; font-weight:600; pointer-events:none; }
+#when div { font-weight:400; font-size:13px; }
+@media (max-width:700px) { body { grid-template-columns:minmax(0,1fr); grid-template-rows:55% auto minmax(0,1fr); } #stage{grid-row:1} #time{grid-row:2} #panel { grid-row:3; border:0; } }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>Core viewer</h1>
+  <div class="muted small" id="run"></div>
+  <div id="notes"></div>
+  <label class="field">Colour by<select id="quantity"></select></label>
+  <div id="bar"></div><div id="ends"><span></span><span></span><span></span></div>
+  <div class="muted small" id="about"></div>
+  <label class="field">Cut-away wedge <output id="wedgeO"></output><input type="range" id="wedge" min="0" max="240" step="10" value="120"></label>
+  <label class="field">Turn the cut <output id="turnO"></output><input type="range" id="turn" min="0" max="350" step="10" value="270"></label>
+  <label class="field">Slice from the top <output id="topO"></output><input type="range" id="top" min="2" max="100" value="100"></label>
+  <label class="field">Hide low values <output id="lowO"></output><input type="range" id="low" min="0" max="95" step="5" value="0"></label>
+  <fieldset id="show"><legend>Show</legend></fieldset>
+  <p><button id="reset">Reset view</button></p>
+  <div class="muted small">Drag to turn, scroll to zoom, right-drag or Shift-drag to move. Colours keep one scale through the whole run, set by the fuel shown.</div>
+</div>
+<div id="stage"><canvas id="gl"></canvas><div id="when"></div><div id="tip"></div></div>
+<div id="time"><button id="play">Play</button><select id="cycle" aria-label="Cycle" style="width:auto;margin:0"></select><input type="range" id="state" aria-label="Depletion state" min="0" step="1" value="0"></div>
+<script id="data" type="application/json">/*DATA*/null</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {meta: M, values: RAW} = JSON.parse($("data").textContent);
+const V = {};
+for (const k in RAW) { const s = atob(RAW[k]), b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); V[k] = new Float32Array(b.buffer); }
+const Q = Object.fromEntries(M.quantities.map(q => [q.key, q]));
+const KINDS = ["Inner drivers", "Outer drivers", "Internal blankets", "Radial blankets"];
+const H = M.height, R = M.pitch / Math.sqrt(3), NS = M.slots.length;
+const at = (k, state, slot, cell) => V[k][(state * NS + slot) * Q[k].cells + cell];
+const fmt = v => !Number.isFinite(v) ? "no data" : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2);
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+const RAMP = {seq: M.seq.map(rgb), div: M.div.map(rgb)};
+function colour(scale, f) {
+  const r = RAMP[scale], x = Math.min(Math.max(f, 0), 1) * (r.length - 1), i = Math.min(Math.floor(x), r.length - 2);
+  return r[i].map((a, j) => a + (r[i + 1][j] - a) * (x - i));
+}
+
+// ---- controls
+$("run").textContent = M.run;
+for (const q of M.quantities) $("quantity").add(new Option(q.label, q.key));
+const shown = {};
+function toggle(key, text, on) {
+  const l = document.createElement("label"), c = document.createElement("input");
+  c.type = "checkbox"; c.checked = shown[key] = on;
+  c.onchange = () => { shown[key] = c.checked; update(); };
+  l.append(c, " " + text); $("show").append(l);
+}
+KINDS.forEach((t, i) => M.slots.some(s => s.kind === i) && toggle(i, t, true));
+if (M.absorbers.length) toggle("rods", "Absorber in the rods", true);
+if (M.other.length) toggle("other", "Reflector, shield and the rest", false);
+for (const t of M.notes) { const p = document.createElement("p"); p.textContent = t; $("notes").append(p); }
+[...new Set(M.states.map(s => s.cycle))].forEach(c => $("cycle").add(new Option("Cycle " + c, c)));
+$("state").max = M.states.length - 1;
+
+function range(q) {                       // over the whole run, for the fuel shown
+  let lo = Infinity, hi = -Infinity;
+  const a = V[q.key], n = q.cells;
+  for (let i = 0; i < a.length; i++) {
+    if (!shown[M.slots[Math.floor(i / n) % NS].kind] || !Number.isFinite(a[i])) continue;
+    if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i];
+  }
+  if (hi < lo) return [0, 1];
+  if (q.scale === "div") { const m = Math.max(Math.abs(lo), Math.abs(hi)) || 1; return [-m, m]; }
+  return [0, hi || 1];
+}
+
+// ---- scene: one record per prism {x, y, r, z0, z1, rgb, ...}
+let prisms = [], ranges = {};
+function build() {
+  const q = Q[$("quantity").value], s = +$("state").value, st = M.states[s];
+  const key = q.key + KINDS.map((_, i) => +!!shown[i]).join(""), [lo, hi] = ranges[key] ??= range(q);
+  const top = -H / 2 + H * $("top").value / 100, half = $("wedge").value / 2, dir = +$("turn").value, low = $("low").value / 100;
+  const cut = (x, y) => { if (!half || Math.hypot(x, y) < 1) return false; const d = Math.abs(((Math.atan2(y, x) * 180 / Math.PI - dir) % 360 + 540) % 360 - 180); return d < half; };
+  prisms = [];
+  const add = (p, z0, z1, limit) => { z1 = Math.min(z1, limit); if (z1 - z0 > 1e-3) prisms.push({...p, z0, z1}); };
+  let peak = null, dz = H / q.cells;
+  M.slots.forEach((c, i) => {
+    if (!shown[c.kind] || cut(c.x, c.y)) return;
+    for (let k = 0; k < q.cells; k++) {
+      const v = at(q.key, s, i, k), ok = Number.isFinite(v);
+      const f = (v - lo) / (hi - lo), strength = q.scale === "div" ? Math.abs(2 * f - 1) : f;
+      if (low && !(strength >= low)) continue;
+      const z0 = -H / 2 + k * dz;
+      if (z0 >= top - 1e-3) continue;
+      if (ok && (!peak || v > peak.v)) peak = {v, c, z: z0 + dz / 2};
+      add({x: c.x, y: c.y, r: R * 0.97, rgb: ok ? colour(q.scale, f) : [.85, .85, .85], slot: i, cell: k}, z0, z0 + dz, top);
+    }
+  });
+  if (shown.rods) for (const a of M.absorbers) if (!cut(a.x, a.y)) {
+    const ins = a.bank ? st.bank : a.insertion, tip = H / 2 - ins * H;
+    add({x: a.x, y: a.y, r: R * 0.8, rgb: [.2, .2, .2], absorber: a, ins}, tip, tip + H, +$("top").value < 100 ? top : 1e9);
+  }
+  if (shown.other) for (const o of M.other) if (!cut(o.x, o.y)) add({x: o.x, y: o.y, r: R * 0.97, rgb: [.8, .8, .79], other: o}, -H / 2, H / 2, top);
+  const bank = st.bank == null ? "" : ` · bank ${(100 * st.bank).toFixed(0)} % in`;
+  $("when").textContent = `Cycle ${st.cycle}, day ${st.day.toFixed(0)} of ${st.days.toFixed(0)}${bank}`;
+  const d = document.createElement("div"); d.className = "muted";
+  d.textContent = peak ? `Highest shown: ${fmt(peak.v)} ${q.unit}, slot (${peak.c.q}, ${peak.c.r}), ${Math.round(peak.z) > 0 ? "+" : Math.round(peak.z) < 0 ? "−" : ""}${Math.abs(peak.z).toFixed(0)} cm from the midplane` : "Nothing to show with these settings";
+  $("when").append(d);
+  $("cycle").value = st.cycle;
+  $("bar").style.background = `linear-gradient(90deg,${(q.scale === "div" ? M.div : M.seq).join(",")})`;
+  const e = $("ends").children; e[0].textContent = fmt(lo); e[1].textContent = q.unit; e[2].textContent = fmt(hi);
+  $("about").textContent = q.note + ` ${q.cells} cells over ${H.toFixed(0)} cm.`;
+  $("wedgeO").textContent = $("wedge").value + "°"; $("turnO").textContent = $("turn").value + "°";
+  $("topO").textContent = `${Math.round(H * $("top").value / 100)} cm left`; $("lowO").textContent = low ? `below ${(100 * low).toFixed(0)} % of scale` : "off";
+}
+
+// ---- WebGL: one unit prism, instanced
+const cv = $("gl"), gl = cv.getContext("webgl2", {antialias: true});
+if (!gl) $("when").textContent = "This viewer needs WebGL 2, which this browser has turned off.";
+const mesh = [];
+{
+  const P = [...Array(7).keys()].map(k => [Math.cos(k * Math.PI / 3), Math.sin(k * Math.PI / 3)]);
+  const v = (x, y, z, n, u, w) => mesh.push(x, y, z, ...n, u, w);       // u, w: -1..1 across the face; |1| = edge
+  for (let k = 0; k < 6; k++) {
+    const [a, b] = [P[k], P[k + 1]], t = (k + .5) * Math.PI / 3, n = [Math.cos(t), Math.sin(t), 0];
+    for (const [p, z, u] of [[a, 0, -1], [b, 0, 1], [b, 1, 1], [a, 0, -1], [b, 1, 1], [a, 1, -1]]) v(p[0], p[1], z, n, u, 2 * z - 1);
+    v(0, 0, 1, [0, 0, 1], 0, 0); v(a[0], a[1], 1, [0, 0, 1], 1, 0); v(b[0], b[1], 1, [0, 0, 1], 1, 0);
+    v(0, 0, 0, [0, 0, -1], 0, 0); v(b[0], b[1], 0, [0, 0, -1], 1, 0); v(a[0], a[1], 0, [0, 0, -1], 1, 0);
+  }
+}
+let prog, ibuf, uM;
+if (gl) {
+  const sh = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s)); return s; };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+    layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 e;
+    layout(location=3) in vec3 c; layout(location=4) in vec2 z; layout(location=5) in vec3 col;
+    uniform mat4 m; out vec3 vn; out vec2 ve; out vec3 vc;
+    void main(){ vn=n; ve=e; vc=col; gl_Position=m*vec4(c.xy+p.xy*c.z, mix(z.x,z.y,p.z), 1.); }`));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; in vec3 vn; in vec2 ve; in vec3 vc; out vec4 o;
+    void main(){
+      float light = vn.z>.5 ? 1. : .87+.08*dot(vn.xy, normalize(vec2(-.6,-.8)));
+      vec2 w = max(fwidth(ve),1e-4), d = smoothstep(1.-1.6*w, vec2(1.), abs(ve));
+      o = vec4(mix(vc*light, vec3(1.), max(d.x*.6, d.y*.25)), 1.); }`));
+  gl.linkProgram(prog); gl.useProgram(prog); uM = gl.getUniformLocation(prog, "m");
+  const attr = (loc, n, stride, off, div) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride * 4, off * 4); gl.vertexAttribDivisor(loc, div); };
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh), gl.STATIC_DRAW);
+  attr(0, 3, 8, 0, 0); attr(1, 3, 8, 3, 0); attr(2, 2, 8, 6, 0);
+  ibuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ibuf);
+  attr(3, 3, 8, 0, 1); attr(4, 2, 8, 3, 1); attr(5, 3, 8, 5, 1);
+  gl.enable(gl.DEPTH_TEST); gl.clearColor(1, 1, 1, 1);
+}
+const HOME = {az: -75, el: 32, dist: 560, t: [0, 0, 8]};
+let cam = structuredClone(HOME);
+const sub = (a, b) => a.map((v, i) => v - b[i]), dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => { const l = Math.hypot(...a); return a.map(v => v / l); };
+const TAN = Math.tan(17 * Math.PI / 180);
+function view() {
+  const a = cam.az * Math.PI / 180, e = cam.el * Math.PI / 180;
+  const back = [Math.cos(a) * Math.cos(e), Math.sin(a) * Math.cos(e), Math.sin(e)];
+  const eye = cam.t.map((v, i) => v + back[i] * cam.dist), right = unit(cross([0, 0, 1], back)), up = cross(back, right);
+  const asp = cv.clientWidth / Math.max(cv.clientHeight, 1);
+  return {eye, back, right, up, asp, tan: TAN * Math.max(1, 1.15 / asp)};
+}
+function draw() {
+  if (!gl) return;
+  const dpr = Math.min(devicePixelRatio || 1, 2), w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  const {eye, back, right, up, asp, tan} = view(), near = 5, far = 5000, f = 1 / tan;
+  const A = (far + near) / (near - far), B = 2 * far * near / (near - far), m = [];
+  for (let i = 0; i < 3; i++) m.push(right[i] * f / asp, up[i] * f, back[i] * A, -back[i]);
+  m.push(-dot(right, eye) * f / asp, -dot(up, eye) * f, -dot(back, eye) * A + B, dot(back, eye));
+  gl.viewport(0, 0, w, h); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix4fv(uM, false, m); gl.drawArraysInstanced(gl.TRIANGLES, 0, mesh.length / 8, prisms.length);
+}
+let queued = false;
+const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; draw(); }); } };
+function update() {
+  build(); $("tip").style.display = "none";
+  if (gl) gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(prisms.flatMap(p => [p.x, p.y, p.r, p.z0, p.z1, ...p.rgb])), gl.DYNAMIC_DRAW);
+  redraw();
+}
+
+// ---- hover: ray against every prism
+const NORMALS = [30, 90, 150].map(d => [Math.cos(d * Math.PI / 180), Math.sin(d * Math.PI / 180)]);
+function pick(px, py) {
+  const {eye, back, right, up, asp, tan} = view();
+  const sx = (2 * px / cv.clientWidth - 1) * tan * asp, sy = (1 - 2 * py / cv.clientHeight) * tan;
+  const d = back.map((b, i) => -b + right[i] * sx + up[i] * sy);
+  let best = null, bt = Infinity;
+  for (const p of prisms) {
+    let t0 = 0, t1 = bt;
+    const slab = (o, v, lo, hi) => { if (Math.abs(v) < 1e-9) { if (o < lo || o > hi) t1 = -1; return; } const a = (lo - o) / v, b = (hi - o) / v; t0 = Math.max(t0, Math.min(a, b)); t1 = Math.min(t1, Math.max(a, b)); };
+    const ap = p.r * Math.sqrt(3) / 2;
+    slab(eye[2], d[2], p.z0, p.z1);
+    for (const n of NORMALS) { if (t1 <= t0) break; slab((eye[0] - p.x) * n[0] + (eye[1] - p.y) * n[1], d[0] * n[0] + d[1] * n[1], -ap, ap); }
+    if (t1 > t0 && t0 < bt) { bt = t0; best = p; }
+  }
+  return best;
+}
+const nice = t => t.replaceAll("_", " ").replace(/^./, c => c.toUpperCase());
+function tip(ev) {
+  const b = cv.getBoundingClientRect(), x = ev.clientX - b.left, y = ev.clientY - b.top, p = pick(x, y), T = $("tip");
+  if (!p) { T.style.display = "none"; return; }
+  T.textContent = "";
+  const line = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; T.append(e); return e; };
+  if (p.absorber) { line("b", nice(p.absorber.type)); line("div", `Slot (${p.absorber.q}, ${p.absorber.r})`); line("div", `Absorber ${(100 * p.ins).toFixed(0)} % in`); }
+  else if (p.other) { line("b", nice(p.other.type)); line("div", `Slot (${p.other.q}, ${p.other.r})`); }
+  else {
+    const q = Q[$("quantity").value], s = +$("state").value, c = M.slots[p.slot], dz = H / q.cells, z = -H / 2 + p.cell * dz;
+    line("b", `${fmt(at(q.key, s, p.slot, p.cell))} ${q.unit}`);
+    line("div", `${KINDS[c.kind].slice(0, -1)}, slot (${c.q}, ${c.r}), ${z.toFixed(0)} to ${(z + dz).toFixed(0)} cm`);
+    line("div", M.assemblies[M.states[s].c][p.slot] || "", "muted");
+    const t = document.createElement("table");
+    for (const o of M.quantities) if (o !== q) {
+      const r = t.insertRow(), cell = Math.min(Math.floor((p.cell + .5) / q.cells * o.cells), o.cells - 1);
+      r.insertCell().textContent = o.label; r.insertCell().textContent = `${fmt(at(o.key, s, p.slot, cell))} ${o.unit}`;
+    }
+    T.append(t);
+  }
+  T.style.display = "block";
+  T.style.left = Math.max(4, x + 16 + T.offsetWidth > b.width ? x - T.offsetWidth - 12 : x + 16) + "px";
+  T.style.top = Math.max(4, Math.min(y + 12, b.height - T.offsetHeight - 6)) + "px";
+}
+const down = new Map(); let pinch = 0;
+cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); down.set(e.pointerId, [e.clientX, e.clientY]); pinch = 0; $("tip").style.display = "none"; };
+cv.onpointerup = cv.onpointercancel = e => { down.delete(e.pointerId); pinch = 0; };
+cv.onpointerleave = () => { $("tip").style.display = "none"; };
+cv.oncontextmenu = e => e.preventDefault();
+cv.onpointermove = e => {
+  const o = down.get(e.pointerId);
+  if (!o) { tip(e); return; }
+  const dx = e.clientX - o[0], dy = e.clientY - o[1]; down.set(e.pointerId, [e.clientX, e.clientY]);
+  if (down.size === 2) { const [a, b] = [...down.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]); if (pinch) zoom(pinch / d); pinch = d; }
+  else if (e.shiftKey || e.buttons === 2) { const v = view(), k = 2 * cam.dist * v.tan / cv.clientHeight; cam.t = cam.t.map((t, i) => t - v.right[i] * dx * k + v.up[i] * dy * k); }
+  else { cam.az -= dx * .4; cam.el = Math.min(89, Math.max(-89, cam.el + dy * .4)); }
+  redraw();
+};
+const zoom = f => { cam.dist = Math.min(2000, Math.max(80, cam.dist * f)); redraw(); };
+cv.addEventListener("wheel", e => { e.preventDefault(); zoom(Math.exp(e.deltaY * .001)); }, {passive: false});
+
+for (const id of ["quantity", "wedge", "turn", "top", "low", "state"]) $(id).addEventListener("input", update);
+$("cycle").onchange = () => { $("state").value = M.states.findIndex(s => s.cycle === +$("cycle").value); update(); };
+$("reset").onclick = () => { cam = structuredClone(HOME); redraw(); };
+let timer = null;
+$("play").onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; $("play").textContent = "Play"; return; }
+  $("play").textContent = "Pause";
+  timer = setInterval(() => { $("state").value = (+$("state").value + 1) % M.states.length; update(); }, 600);
+};
+new ResizeObserver(redraw).observe($("stage"));
+update();
+</script>
+</body>
+</html>

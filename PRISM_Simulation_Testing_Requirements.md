@@ -74,6 +74,9 @@ At every cycle, the total actinide mass in: (fresh fuel loaded) + (in-vessel inv
 **T4.4 — Fission product inventory**
 Dominant neutron-absorbing fission products (Xe-135, Sm-149, Nd-148 as burnup monitor) must show physically plausible cycle-averaged concentrations. Xe-135 and Sm-149 must reach saturation equilibrium within the first depletion timestep of each cycle.
 
+**T4.5 — Plutonium no longer weapon-grade (added 2026-12-24)**
+Every discharged driver assembly must have Pu-240/Pu-239 above 0.10 by weight. The 0.10 line comes from the US–Russia Plutonium Management and Disposition Agreement (PMDA; 2000, amended 2010), which defines weapon-grade plutonium as Pu-240/Pu-239 of no more than 0.10 (Article I.1). TerraPower quotes it as a requirement and gives 11 % for Natrium fuel (Hejzlar 2021, slide 35). Blankets breed nearly pure Pu-239 and are reported separately, with the mix of the whole discharged batch. The agreement's own disposal criteria are different: burnup (for BN-800, at least 4.5 % of heavy atoms per assembly and 6 % per batch) and at least 1 Sv/h at 1 m after 30 years. Burnup is reported beside the ratio; dose is not calculated.
+
 ---
 
 ## T5 — Numerical and Statistical Convergence

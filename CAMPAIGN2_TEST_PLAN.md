@@ -1,11 +1,27 @@
-# Campaign 2 test plan (draft, 2026-12-24)
+# Campaign 2 test plan (draft, updated 2026-12-24)
 
 What campaign 2 has to demonstrate, the runs that demonstrate it, and what counts as a pass. Decisions and evidence are in
-`CAMPAIGN2_PLAN.md`; the full test definitions are in `PRISM_Simulation_Testing_Requirements.md`. Nothing here has been queued.
+`CAMPAIGN2_PLAN.md`; the full test definitions are in `PRISM_Simulation_Testing_Requirements.md`. No campaign run has been queued.
+
+## Status
+
+| Item | State | Evidence or next step |
+|---|---|---|
+| GPU code | **Fixed on both hosts,** agrees with the CPU. Three short runs left to meet the gate's precision | S0.5 |
+| Triplett's percentages | **Decided:** wt% of fuel alloy | S0.1 |
+| Batch settings | **Agreed**, except one test after a rod move | S0.4 |
+| Driver pins and mass | **Decided 2026-12-25:** `anl_abr_driver` for B1, `anl_sprism_driver` for the rest; shorter cycles accepted | S0.3 |
+| Startup cores | **Running:** content searches, jobq #94–100 (`bench/startup_content.py`) | S0.6 |
+| Equilibrium shutdown margin, UNF and breeder | **Decided 2026-12-25:** 37 × 2.10 cm rod pins everywhere, B1 TRU cut by 0.35 wt%; the breeder's standard pin brings it within the limit | S0.6 |
+| Runner changes | All built and unit-tested; low-statistics trial running, GPU checks to do | Stage 1 |
+| Loading checks, rehearsals | Not started | Stages 2 and 3 |
+
+**Order of work:** S0.3 pins → S0.6 startup content → stage 1 runner changes → stage 2 loading checks → stage 3 rehearsals → wave 1.
+Runner changes don't depend on the pin results and are built; their GPU checks come next.
 
 ## Questions to answer
 
-1. **Benchmark:** does the model reproduce Triplett's four cores at Triplett's enrichments (conversion ratio, burnup, cycle length)?
+1. **Benchmark:** does the model reproduce Triplett's four cores at Triplett's fuel content (conversion ratio, burnup, cycle length)?
 2. **Transition:** can each startup fuel reach EG24, with reloads made only of recovered TRU and uranium?
 3. **Makeup:** how much external fissile material does each startup fuel need, and in which reloads?
 4. **Operability:** does every cycle stay critical on the control bank, and shut down with one rod stuck?
@@ -14,59 +30,139 @@ HALEU once-through sits outside question 2. It is the comparison point for Kemme
 
 ## Runs
 
-All are pin-level with 5 axial zones, rod programme, `low_leakage` shuffle and strict GPU mode. Enrichment is fixed.
+All are pin-level with 5 axial zones, rod programme, `low_leakage` shuffle and strict GPU mode. Reload content is fixed; startup content is lower
+where S0.6 requires it. Every transport gets a new recorded seed.
 
 **Benchmarks:** follow the published pattern. External makeup is allowed and reported.
 
-| Run | Fuel and makeup | Layout | Fresh fuel | Design cycle | Benchmark CR |
-|---|---|---|---|---|---|
-| B1 UNF burner | LWR UNF TRU, Triplett's fissile share | UNF burner | 18.9 % inner / 22.7 % outer TRU | 365 d | 0.72 |
-| B2 Breakeven | Pu, Triplett's fissile share | Breakeven | 21.1 % TRU | 700 d | 1.06 |
-| B3 Breeder | Pu, Triplett's fissile share | Breeder | 20.9 % TRU | 700 d | 1.23 |
-| B4 Weapons-Pu consumption | Weapons-grade Pu | Breakeven | 18.3 % TRU | 790 d | 1.00 |
-| B5 HALEU once-through | HALEU | Current HALEU layout | 16.5 % U-235 | Result | — |
+| Run | Fuel and makeup | Layout | Reload TRU, wt% of alloy | Same, wt% of heavy metal | Driver batches | Design cycle | Benchmark CR |
+|---|---|---|---|---|---|---|---|
+| B1 UNF burner | LWR UNF TRU, Triplett's fissile share | UNF burner | 18.55 inner / 22.35 outer (Triplett 18.9 / 22.7) | 20.6 / 24.8 | 4 | 365 d | 0.72 |
+| B2 Breakeven | Pu, Triplett's fissile share | Breakeven | 21.1 | 23.4 | 3 | 700 d | 1.06 |
+| B3 Breeder | Pu, Triplett's fissile share | Breeder | 20.9 | 23.2 | 3 | 700 d | 1.23 |
+| B4 Weapons-Pu consumption | Weapons-grade Pu | Breakeven | 18.3 | 20.3 | 3 | 790 d | 1.00 |
+| B5 HALEU once-through | HALEU | Current HALEU layout | 16.5 % U-235 in uranium | — | 3 | Result | — |
+
+Loadouts: `prism_c2_*.json` (`bench/make_campaign2_loadouts.py`). B4 and E3 are the same simulation, so one run
+(`prism_c2_b4_weapons_pu`) counts for both (user, 2026-12-25): eight runs in all.
 
 **Startup fuels → EG24:** our tests. Each must reach reloads made only of recovered TRU and uranium.
 
-| Run | Startup fuel | Layout | Fresh fuel | Design cycle |
+| Run | Startup fuel | Layout | Fuel content to try first (wt% of alloy) | Design cycle |
 |---|---|---|---|---|
-| E1 LWR UNF → EG24 | LWR UNF TRU | Breakeven | 21.1 % TRU, to confirm in stage 2 | 700 d |
-| E2 Reactor-Pu → EG24 | Reactor-grade Pu | Breakeven | 21.1 % TRU, to confirm in stage 2 | 700 d |
-| E3 Weapons-Pu → EG24 | Weapons-grade Pu | Breakeven | 18.3 % TRU, to confirm in stage 2 | 790 d |
-| E4 HALEU → EG24 | HALEU | Set in stage 2 | Set in stage 2, U-235 ≤ 19.75 % | Result |
+| E1 LWR UNF → EG24 | LWR UNF TRU | Breakeven | 21.1 % TRU | 700 d |
+| E2 Reactor-Pu → EG24 | Reactor-grade Pu | Breakeven | 21.1 % TRU | 700 d |
+| E3 Weapons-Pu → EG24 (B4's run) | Weapons-grade Pu | Breakeven | 18.3 % TRU | 790 d |
+| E4 HALEU → EG24 | HALEU | Current HALEU layout, no internal blankets | 16.5 % U-235 startup; reloads: recovered TRU, plus HALEU to bank-out k = 1.05, U-235 ≤ 19.75 % | Result |
 
-**Length:** up to 12 cycles, ending early once T7.3 and T7.5 pass. Campaign 1's 8 cycles were not always enough: the UNF conversion
-ratio was still changing by 1.9 % over its last three cycles, against the 1 % allowed.
+E1 and E2 use our own fuel mixes, which hold less fissile Pu than Triplett's (0.558 and 0.669 of TRU, against about 0.597 and 0.748). The same
+percentage is therefore a weaker core. Stage 2 sets the final content.
+
+**Length:** up to 12 cycles, ending early once T7.3 and T7.5 pass. A weaker startup core may lengthen the approach to equilibrium.
 
 ## Stage 0: settle the model
 
-| ID | Check | Method | Exit criterion |
+| ID | Check | Exit criterion | Status |
 |---|---|---|---|
-| S0.1 | Basis of Triplett's percentages | Read Table II in the paper | **Decided 2026-12-24: per alloy.** The paper only says "wt%"; per heavy metal, UNF, breakeven and weapons-Pu can't reach their cycle length (table in `CAMPAIGN2_PLAN.md`). The two differ by 11 % in TRU and 6,400–6,900 pcm in startup k |
-| S0.2 | Pin/search offset | One UNF BOC core, 8 transports: pin and smeared × bank in and out × GPU and CPU | **Cause found 2026-12-24:** a missing reset in the GPU code. The patched build agrees with the CPU. True pin − smeared offset is about +260 to +290 pcm |
-| S0.5 | GPU build gate (new) | For every new GPU build or geometry feature: CPU and GPU k for pins + movable rods (bank in and out), pins alone, smeared + rods, and one depleted core with reaction rates | Every k within 3σ, with σ of the difference ≤ 35 pcm; no pin run starts on a build that hasn't passed. **2026-12-24, patched build:** depleted breeder core (pins, 5 zones, 3 seeds per code) CPU − GPU = +15 ± 28 pcm, core-wide fission rates within about 0.1 %, assembly-power scatter the same between codes as between seeds. Fresh UNF with the bank in agrees (−61 pcm, GPU − CPU) but the GPU σ alone is 43 pcm, so it needs more histories to meet the 35 pcm limit |
-| S0.3 | Driver heavy-metal loading | Compare each pin design with Triplett's burnup, power and cycle length | T2.1 is expected to pass, or its deviation is accepted in writing |
-| S0.4 | GPU run profiles | Finish jobq #73, then repeat the chosen settings with 3 seeds | Spread between seeds agrees with the quoted σ; trimmed − full k within 50 pcm; inactive batches tested after a rod move |
+| S0.1 | Basis of Triplett's percentages | One basis chosen | **Closed:** per alloy (user, 2026-12-24) |
+| S0.2 | Pin/search offset | Cause known, CPU and GPU agree | **Closed:** GPU code bug, fixed |
+| S0.3 | Driver pin and heavy-metal mass | A pin chosen for each core; T2.1 expected to pass, or its deviation accepted in writing | **Decided 2026-12-25;** jobq #87–89 still finishing |
+| S0.4 | GPU run profiles | Seed-to-seed spread agrees with the quoted σ; trimmed − full k within 50 pcm; inactive batches tested after a rod move | **Mostly done** |
+| S0.5 | GPU build gate, for every new GPU build or geometry feature | CPU and GPU k within 3σ, with σ of the difference ≤ 35 pcm, for the five cases below | **Agrees everywhere tested;** three short runs left |
+| S0.6 | Startup content (new) | Each core's startup content passes stage 2, and its equilibrium BOC k is within the stuck-rod limit | **Not started** |
 
-**S0.3 is new.** Drivers discharged in cycles 3 onwards show that all four of campaign 1's benchmark cores miss Triplett's burnup:
+### S0.1: weight basis
 
-| Core | Pin design | HM per driver | Mean discharge burnup | Triplett | T2.1 (±5) |
-|---|---|---|---|---|---|
-| UNF burner | `anl_abr_driver` | 62.5 kg | 77 MWd/kg | 87.5 | Fails low |
-| Breakeven | `anl_sprism_driver` | 98.0 kg | 131 | 106.3 | Fails high |
-| Weapons-Pu | `anl_sprism_driver` | 98.0 kg | 140 | 106.3 | Fails high |
-| Breeder | `anl_hcr_driver` | 118.8 kg | 109 | 103.2 | Fails high (5.8; the target was wrongly 106.3 until 2026-12-24) |
+The paper only says "wt%". Per heavy metal, UNF, breakeven and weapons-Pu can't reach their cycle length. Per alloy, UNF can, and breakeven and
+weapons-Pu come within 600–800 pcm. The full table is in `CAMPAIGN2_PLAN.md`.
 
-Burnup follows directly from power, time and driver mass, so a new enrichment won't fix it. The likely levers are the pin design
-and Triplett's capacity factor (we run at 100 %). Heavier drivers would lower breakeven burnup but probably raise its CR, which is
-already too high, so T1.4 and T2.1 have to be judged together.
+### S0.2 and S0.5: GPU build
 
-**Found 2026-12-24: the UNF core runs the wrong batch scheme.** `BatchConfig.prism_unf_recycle` replaces a third of the drivers per cycle;
-Triplett's Table II says 0.25. Three 365-day batches give 76.7 MWd/kg, which is campaign 1's 77. Four give 102 at full power, and
-Triplett's 87.5 at a capacity factor of about 86 % with our 62.5 kg drivers (or at 100 % with about 73 kg). The paper gives neither
-number. Applying 86 % to every core would bring breakeven to about 112, weapons-Pu 120 and breeder 94, so it doesn't fix all four.
+The GPU code kept old position data when a neutron crossed certain surfaces, so models with pins and movable rods read 300–1,000 pcm low. That
+explains campaign 1's changing pin/search offset. The true offset (pin − smeared) is about +260 to +290 pcm in the UNF startup core.
 
-**S0.4 so far.** 1M particles per batch gives the best GPU throughput for searches, but a search needs few histories:
+| Case (patched build) | GPU − CPU | σ limit met? |
+|---|---|---|
+| Fresh UNF, pins + rods, bank out | +14 ± 31 pcm | Yes |
+| Fresh UNF, pins + rods, bank in | −61 ± 50 pcm | **No, needs a longer run** |
+| Fresh UNF, smeared + rods, bank out | −51 ± 38 pcm | **Just misses; needs a longer run** |
+| Pins without movable rods | Not rerun: the bug doesn't affect this case | **To run once** |
+| Depleted breeder, pins + 5 zones, 3 seeds per code | −15 ± 28 pcm | Yes |
+
+In the depleted core, core-wide fission rates agree within about 0.1 %. Assembly power differs by 1.4 % between codes, the same as between two seeds of
+one code (1.3–1.5 %). So one solve carries about 1 % noise in each assembly's power, and single-step peaks shouldn't be read more finely.
+
+### S0.3: driver pin and heavy-metal mass
+
+Burnup depends almost entirely on power, time and driver mass, so fuel content can't fix it. Campaign 1 missed Triplett in all four cores. Expected
+burnups for the other pin are scaled by driver mass, at full power:
+
+| Core | Pin now | HM per driver | Burnup | Pin under test | HM per driver | Expected burnup | Triplett (T2.1 ± 5) |
+|---|---|---|---|---|---|---|---|
+| B1 UNF burner | `anl_abr_driver` | 62.5 kg | 77 with 3 batches, 102 with 4 | `anl_hcr_driver` | 73 kg | 87 | 87.5 |
+| B2 Breakeven | `anl_sprism_driver` | 98.0 kg | 131 | `anl_hcr_driver` | 119 kg | 108 | 106.3 |
+| B3 Breeder | `anl_hcr_driver` | 118.8 kg | 109 | `anl_sprism_driver` | 98 kg | 132 | 103.2 |
+| B4 Weapons-Pu | `anl_sprism_driver` | 98.0 kg | 140 | `anl_hcr_driver` | 119 kg | 115 | 106.3 |
+
+**Startup results so far** (smeared, all-fresh, per alloy; depletion still running):
+
+| Core | k, pin now | k, pin under test | Stuck-rod margin now | Stuck-rod margin, pin under test |
+|---|---|---|---|---|
+| B1 UNF burner | 1.137 | 1.211 | −6,202 pcm | −12,511 pcm |
+| B2 Breakeven | 1.102 | 1.200 | −3,140 | −11,913 |
+| B3 Breeder | 1.194 | 1.092 | −11,381 | −2,564 |
+| B4 Weapons-Pu | 1.096 | 1.197 | −2,693 | −11,642 |
+
+- The heavier pin adds about 10,000 pcm to breakeven and weapons-Pu, which need only 600–800. **It fixes burnup but probably leaves too much reactivity
+  to shut down safely, even at equilibrium.** An in-between pin looks more likely.
+- **B1's heavier pin is ruled out (jobq #90 finished 2026-12-24).** Estimated equilibrium BOC k is 1.147, bank out, against a stuck-rod limit of 1.041 with
+  today's rods: about 8,900 pcm too much, and the larger rod pins recover only about 1,000. B1 keeps `anl_abr_driver`, and its burnup miss is reported.
+- On the standard pin, the breeder's startup k is about the same as breakeven's.
+- **Capacity factor is not a lever: runs use 100 % between refuellings (user, 2026-12-24).** Thermal storage or batteries follow the grid, so the
+  reactor stays at full power. Only driver mass is left to match burnup at Triplett's cycle length and batch count.
+- Driver mass that would match Triplett's mean burnup at full power: B1 about 73 kg, B2 121 kg, B3 125 kg, B4 129 kg. For B1 and B2 that is about
+  the `anl_hcr_driver` loading; B3 and B4 need slightly more.
+- **Decided 2026-12-25: the lighter pins.** Interim estimates from jobq #87–89: with `anl_hcr_driver`, equilibrium BOC k is 1.121 (breakeven) and 1.119
+  (weapons-Pu) against stuck-rod limits of 1.039. With `anl_sprism_driver` the breeder's is 1.021 against 1.052. Estimated equilibrium cycles, smeared model:
+  554 d (breakeven), 512 d (breeder), 633 d (weapons-Pu), or 73–80 % of design, so T1.5 is expected to fail. Burnups scaled to those lengths: 104, 97 and 112 MWd/kg.
+- Heavier drivers probably raise the CR as well, so T1.4 and T2.1 have to be judged together.
+
+### S0.6: startup content
+
+At Triplett's content, every all-fresh core stays above k = 1 with the whole bank in. Startup cores need less TRU, and reloads then move
+to Triplett's content. Equilibrium has to pass too. These estimates use k at the average fuel age, at full power, with today's pins:
+
+| Core | Estimated equilibrium BOC k, bank out | Highest k that keeps the stuck-rod margin | Result |
+|---|---|---|---|
+| B1 UNF burner | 1.069 | 1.051 | **Too high by about 1,800 pcm** |
+| B2 Breakeven | 1.027 | 1.054 | Fits |
+| B3 Breeder | 1.115 | 1.040 | **Too high by about 7,500 pcm** |
+| B4 Weapons-Pu | 1.024 | 1.053 | Fits |
+
+A weaker startup core doesn't help B1 and B3 at equilibrium. The options are a lighter pin, or stronger control rods (our rod design is assumed;
+positions are fixed). Redo this table with each chosen pin.
+
+**Larger control-rod pins (tested 2026-12-24, jobq #91–93, `bench/rod_pins.py`).** Smeared, all-fresh alloy cores, 90 % B-10, 5M-history GPU
+transports. Worth is Δk/k between rods out and in; the statistical error on each is about 50–100 pcm. The limit is a point estimate for the
+1,000 pcm margin, without 2σ, the pin/search offset, or end-of-life boron loss.
+
+| Rod pins | B4C share of the rod | Bank worth less the stuck rod, UNF / breakeven / breeder (pcm) | Highest bank-out k, UNF / breakeven / breeder |
+|---|---|---|---|
+| 37 × 1.85 cm (today) | 38 % | 5,794 / 5,867 / 4,801 | 1.050 / 1.051 / 1.040 |
+| 37 × 2.10 cm | 50 % | 6,750 / 6,522 / 5,306 | 1.061 / 1.059 / 1.045 |
+| 19 × 2.95 cm | 53 % | 6,739 / 6,583 / 5,262 | 1.061 / 1.059 / 1.045 |
+
+About 30–38 % more boron gives 10–16 % more worth. The two larger designs perform the same, so 37 × 2.10 cm is preferred: its thinner pins
+run cooler. In reactivity, the equilibrium gap falls from 1,670 to about 700 pcm for UNF and from 6,510 to about 6,010 pcm for the breeder.
+Both cores also end the cycle with reactivity to spare. By the linear estimate, running to bank-out k = 1.002 stretches the UNF cycle by about 29 %
+and lowers its BOC k by about 1,570 pcm, which closes the gap; the breeder's 65 % longer cycle gives about 2,860 pcm, which does not. But the longer UNF cycle would take burnup from
+about 102 to 130 MWd/kg, further from Triplett's 87.5. **Alternative for UNF:** keep 365 days and cut TRU by about 0.3–0.4 percentage points (from 18.9/22.7 wt%;
+scaled from the difference between the per-HM and per-alloy cores), which departs slightly from the fixed content. Not decided.
+Weapons-Pu was not run (it already fits).
+
+### S0.4: run profiles
+
+1M particles per batch gives the best GPU throughput for searches, but a search needs few histories:
 
 | Trimmed search | Active histories | Time | Against an untrimmed 250k search (257 s) |
 |---|---|---|---|
@@ -94,12 +190,12 @@ search solve, which the runner then uses for the offset. S1.4 still has to apply
 A larger batch also makes each inactive batch cost more. For depletion that cancels its throughput gain: at 5M active histories, 500k × (3 + 10)
 and 1M × (3 + 5) both take about 455 s, against 506 s today.
 
-| Use | Proposed | σ(k) | Status |
+| Use | Setting | σ(k) | Status |
 |---|---|---|---|
-| Rod search, warm | 500k × (4 + 6) | ~49 pcm | Inactive count untested after a rod move |
+| Rod search, warm | 500k × (4 + 6) | ~49 pcm | Batch size agreed; inactive count untested after a rod move |
 | Depletion solve, warm | 500k × (3 + 10) | ~38 pcm | Agreed 2026-12-24; about 10 % faster than today |
-| First solve of a cycle, cold | 500k × (20 + 65) | ~15 pcm | More precision requested 2026-12-24; about 47 min against 14.5 |
-| Search model at that same rod position, warm | 500k × (4 + 65) | ~15 pcm | Agreed 2026-12-24; needed for the offset, see below |
+| First solve of a cycle, cold | 500k × (20 + 65) | ~15 pcm | Agreed 2026-12-24; about 47 min against 14.5 |
+| Search model at that same rod position, warm | 500k × (4 + 65) | ~15 pcm | Agreed 2026-12-24; needed for the offset, see above |
 | Final k values (T5.1) | 1M × (20 + 35) | ~14 pcm | Large batches pay off here |
 
 Still to test: a rod search starts from the source of a *different* rod position, which these solves don't cover. Compare 2, 4 and 8 inactive
@@ -112,40 +208,47 @@ Campaign 2 gives each transport a new seed and records it in `<run>/seeds.jsonl`
 
 Each change needs a unit test, plus the check below on a short smeared run.
 
-| ID | Change | Check |
-|---|---|---|
-| S1.1 | Reload at fixed enrichment, no k search (built 2026-12-24 with unit tests, `fixed_reload`; also `driver_cycles`, 4 for the UNF benchmark; smeared run still to do) | Every fresh driver is within 0.05 percentage points of its set value; T4.3 closes to 0.1 % |
-| S1.2 | End the cycle when bank-out k − 2σ reaches 1.002 | The chosen end point, checked on the pin model, is ≥ 1.002 and within 100 pcm of it |
-| S1.3 | Release fuel by decay heat, turnaround and plant throughput | Release days match `bench/decay_heat_check.py`: 260 d for the UNF batch, 230 d for breakeven |
-| S1.4 | Correct the pin/search offset at every step, from cycle 0 | Every step's BOS k is within ±200 pcm of the rod target |
-| S1.5 | Makeup report for each reload | External + recovered + stock change = fabricated, to 0.1 % |
-| S1.6 | New random seed for every transport (built 2026-12-24) | `seeds.jsonl` has one unique seed per transport, continued after a restart |
-| S1.7 | Restart | A run stopped mid-cycle and resumed gives the same inventories and k as an uninterrupted one, within 2σ |
+| ID | Change | Check | Status |
+|---|---|---|---|
+| S1.1 | Reload at fixed content, no k search (`fixed_reload`), and `driver_cycles` (4 for B1) | Every fresh driver is within 0.05 percentage points of its set value; T4.3 closes to 0.1 % | Built, unit-tested; smeared run to do |
+| S1.2 | End the cycle when bank-out k − 2σ reaches 1.002, or at the design length if that comes first (`end_on_k`, `min_cycle_days`) | The chosen end point, checked on the pin model, is ≥ 1.002, and within 100 pcm of it if k ended the cycle | Built, unit-tested; GPU check to do |
+| S1.3 | Release fuel by decay heat, turnaround and plant throughput (`cooling_heat_kw`) | Release days match `bench/decay_heat_check.py`: 260 d for the UNF batch, 230 d for breakeven | Built, unit-tested; release and reuse work in the CPU trial (`runs/bench_c2smoke`); GPU check to do |
+| S1.4 | Correct the pin/search offset at every step, from cycle 0 (`step_bias`, on by default) | Every step's BOS k is within ±200 pcm of the rod target | Built, unit-tested; GPU check to do |
+| S1.5 | Makeup report for each reload (`makeup.json`) | External + recovered + stock change = fabricated, to 0.1 % | Built, unit-tested; closes on three CPU trial reloads; GPU check to do |
+| S1.6 | New random seed for every transport | `seeds.jsonl` has one unique seed per transport, continued after a restart | Built, unit-tested; 79 of 79 seeds unique in the CPU trial, across two restarts |
+| S1.7 | Restart | A run stopped mid-cycle and resumed gives the same inventories and k as an uninterrupted one, within 2σ | Smeared-search CPU trial resumed mid-cycle (2026-12-24); comparison with an uninterrupted run on the patched build to do |
+| S1.9 | Reload at the HALEU cap: accepted with `end_on_k` if BOC k is above the end-of-cycle limit (`capped` in `reload_search.json`); it used to stop the run | E4's rehearsal gets past any capped reload | Built 2026-12-25, unit-tested |
+| S1.8 | Separate startup and reload content (`reload_tru_frac`); the loadout's own content is then the startup core's | Cycle 0 holds the startup content; every fresh driver after it holds the reload content | Built, unit-tested; GPU check to do |
 
 ## Stage 2: loading checks
 
-One `loading_check` per run on its all-fresh startup core, with 90 % B-10 rods. All four must pass:
+One `loading_check` per run on its startup core, with 90 % B-10 rods. All must pass:
 
 - Bank-out BOC k is no higher than the bank can hold with one rod stuck (`k_stuck_rod_max`).
 - Stuck-rod margin is at least 1,000 pcm.
 - The longest cycle ending at bank-out k ≥ 1.002 is at least 200 days. Cycle 0 may be short.
 - U-235 is at most 19.75 % (HALEU runs).
+- The estimated equilibrium BOC k at the reload content is also within `k_stuck_rod_max` (new, from S0.6).
 
 HALEU at 16.5 % needs this most. With natural-boron rods it lasted 680 days but failed the stuck-rod check (−554 pcm).
 
 ## Stage 3: rehearsals
 
-E1–E4 run smeared and without axial zones through 6 cycles. That covers the first reload, the first recovered
-TRU and the first zero-makeup reload. Pass if:
+E1–E4 and B1 run smeared and without axial zones through 6 cycles. That covers the first reload, the first recovered
+TRU, the first zero-makeup reload, and the change from startup to reload content. Pass if:
 
 - cycle 1 onwards lasts at least 260 days, so recovered fuel is ready after one cycle;
-- external makeup is falling, and is zero by the third reload (E4 may take longer: report its trend);
+- external makeup is falling, and is zero by the third reload (E runs; E4 may take longer: report its trend);
 - T1.2, T3.6 and T4.3 pass in every cycle.
+
+One pin-level cycle on the patched build then has to finish, including a stop and restart (S1.7), before wave 1.
 
 ## Stage 4: pin-level campaign
 
 - **Wave 1:** B1 and E2. Between them they cover both layouts, reprocessing, a benchmark and a transition.
-- **Wave 2:** the other seven, once wave 1 has finished cycle 2 with T1.2 and T3.6 passing. Campaign 1's failures showed up by then.
+- **Wave 2:** the other six, once wave 1 has finished cycle 2 with T1.2 and T3.6 passing. Campaign 1's failures showed up by then.
+
+If B1's pin or rods aren't settled in time (S0.6), start wave 1 with B2 and E2 instead. That leaves the burner layout untested until wave 2.
 
 ### Pass criteria
 
@@ -157,10 +260,11 @@ TRU and the first zero-makeup reload. Pass if:
 | **T1.5** Cycle length (new) | At least 90 % of design at equilibrium; cycle 1 onwards ≥ 260 d where fuel is recycled | ✔ | Report | ≥ 260 d only |
 | **T2.1** Mean discharge burnup | Within 5 MWd/kg of Triplett at equilibrium | ✔ | Report | Report |
 | **T2.2** Peak discharge burnup | At most 5 % above Triplett | ✔ | Report | Report |
-| **T2.3** Fresh fuel enrichment | At its fixed value, on the basis found in S0.1 | ✔ | ✔ | ✔ |
+| **T2.3** Fresh fuel enrichment | At its fixed value in wt% of alloy, from the first reload; startup core at its S0.6 value | ✔ | ✔ | ✔ |
 | **T2.4** Cooling (changed) | No assembly reprocessed above 5 kW; reload no earlier than cooling + 45 d + plant time | ✔ | — | ✔ |
 | **T3.6** Stuck rod | Shutdown margin ≥ 1,000 pcm at 2σ, every BOC; end-of-life margin reported | ✔ | ✔ | ✔ |
 | **T4.2** Minor actinides | MA/TRU stable at equilibrium; E runs below B1 | ✔ | — | ✔ |
+| **T4.5** Plutonium no longer weapon-grade (new) | Pu-240/Pu-239 > 0.10 by weight in every discharged driver; blankets and the whole batch reported | ✔ | ✔, against Natrium's 0.11 | ✔ |
 | **T4.3** Mass balance | Closes to 0.1 % every cycle | ✔ | ✔ | ✔ |
 | **T7.3** Equilibrium (changed) | Over 3 cycles: CR varies < 1 %, bank-out BOC k < 100 pcm, cycle length < 5 % | ✔ | ✔ | ✔ |
 | **T7.4** Excursion | Rods-in BOC k ≤ 1.010; bank-out BOC k ≤ `k_stuck_rod_max` | ✔ | ✔ | ✔ |
@@ -169,16 +273,21 @@ TRU and the first zero-makeup reload. Pass if:
 T7.5 is the main transition result. For each run, report external fissile by reload, the total before zero, and the reload where it
 reaches zero.
 
-### Where campaign 1 stood on the benchmark CR (withdrawn 2026-12-24: faulty GPU build)
+**T4.5 notes.** It matters most for the runs that start on weapons-grade Pu (B4, E3; Pu-240/Pu-239 about 0.06) and for B5, whose Pu is all bred.
+The others start on reactor-type Pu, far above the line. Campaign 1 inventories give a first look (indicative only; faulty GPU build):
 
-| Core | Latest finished CR | Pass band | Trend |
+| Weapons-Pu core, discharged after | Drivers: lowest / batch | Blankets: lowest / batch | Everything together |
 |---|---|---|---|
-| UNF burner | 0.796 | 0.684–0.756 | Rising |
-| Breakeven | 1.121 | 1.007–1.113 | Falling |
-| Weapons-Pu | 1.072 | 0.950–1.050 | Level |
-| Breeder | 1.175 | 1.169–1.292 | Falling, close to the lower limit |
+| Cycle 0 (one cycle in core) | **0.084** / 0.093 | 0.009 / 0.013 | 0.088 |
+| Cycle 1 (two cycles) | 0.140 / 0.151 | 0.033 / 0.042 | 0.128 |
+| Cycle 4 (three cycles) | 0.249 / 0.267 | 0.078 / 0.100 | 0.203 |
 
-Fixed enrichments will change these. A CR still outside its band at equilibrium is a benchmark finding to report, not something to tune away.
+- **Drivers discharged after the first, short stay may fail.** B4 and E3 should expect that, and cycle 0 may be shorter still in campaign 2.
+- **Blanket Pu stays at or below the line in every core with blankets.** Reprocessed with the drivers, the mix passes from the second discharge on.
+- **The agreement itself is stricter than this test.** The Russian reactors it names must run with a breeding ratio below one or without the radial blanket,
+  and spent plutonium fuel may not be reprocessed until a country's disposition is complete. B4 and E3 have blankets and reprocess, so passing
+  T4.5 doesn't mean they would comply.
+- Tool: `python -m fuel_cycle.disposition runs/<run>`; the runner writes `cycle_NNN/disposition.json`.
 
 ### Hold and stop rules
 
@@ -187,8 +296,9 @@ Fixed enrichments will change these. A CR still outside its band at equilibrium 
 | T3.6 fails at any BOC | Stop the run and review its loading |
 | T4.3 fails | Stop the run: its inventories can't be trusted |
 | T1.2a fails in two consecutive steps | Hold the run and recheck the pin/search offset |
+| The GPU build changes | Repeat S0.5 before any further pin-level transport |
 | A cycle from cycle 1 onwards can't reach 260 d | Hold the run: recovered fuel won't be ready in time |
-| T1.4, T2.1 or T2.2 fails | Keep running and report |
+| T1.4, T2.1, T2.2 or T4.5 fails | Keep running and report |
 | Same failure in both wave 1 runs | Don't start wave 2 |
 
 ## Stage 5: equilibrium checks
@@ -205,19 +315,32 @@ These run on saved cores from the finished campaign, so they don't delay it.
 **Not covered by campaign 2:** T3.2 and T3.5 (power coefficient, neutron lifetime), T4.1, T4.4, T5.4, and T6 (EBR-II, OECD/NEA and
 independent depletion checks). The last group matters most for publication and needs its own plan.
 
-## Time
+## Time and computing
 
-Campaign 1 cycles took 6–7 h (365 d) and 9–12 h (700–790 d) with five to seven runs sharing four GPUs. At those rates 12 cycles is
-about 3 days for B1 and 5 days for each longer run: roughly 1,000–1,100 run-hours for all nine, or about 9 days with five runs at a time. Cheaper searches should
-shorten that. Waiting for wave 1's gate adds about a day. Stages 1–3 have not been timed.
+- Campaign 1 cycles took 6–7 h (365 d) and 9–12 h (700–790 d) with five to seven runs sharing four GPUs. At those rates, nine runs (now eight)
+  take about 1,000–1,100 run-hours, or roughly 9 days with five at a time.
+- The precise first solve adds about 32 min per cycle, and its matching search solve roughly 15 min more. Trimmed searches should save more than that.
+- Waiting for wave 1's gate adds about a day. Stages 1–3 have not been timed.
+- **Noise comes first (user, 2026-12-24): transports stay on the GPUs,** even though a compute2 processor with the same methods is slightly
+  faster per solve (366–398 s against 459–474 s). One CPU transport remains, the axial-shape companion in each depletion step (12–14 min).
+- Both GPU queue workers run the 2026-12-24 fix for two hosts claiming the same job.
 
 ## Choices to confirm
 
 These are the values used above. Each changes a pass criterion or the scope.
 
-1. **Enrichment against cycle length:** enrichment stays fixed and the cycle gets shorter, down to the 260-day floor. Below that the run is
+1. **Fuel content against cycle length:** content stays fixed and the cycle gets shorter, down to the 260-day floor. Below that the run is
    held for a decision.
 2. **T1.5:** 90 % of Triplett's cycle length counts as a pass.
 3. **T2.4:** 5 kW per assembly plus turnaround replaces the old "at least 12 months" rule.
 4. **T7.1 is dropped:** it requires an EG23 equilibrium before EG24, but these runs start the transition from the first core.
 5. **T7.3:** adds cycle length, and uses bank-out k, because rods-in k is held at 1.000 by the search.
+6. **Capacity factor: decided 2026-12-24.** 100 % between refuellings and shuffles; storage covers grid demand.
+7. **Burnup against shutdown margin: decided 2026-12-24.** The stuck-rod margin is kept, and any burnup miss is reported.
+8. **Axial companion: decided 2026-12-24.** Keep it. Short CPU runs are fine; days of full CPU load are not, because the fans get loud.
+
+## Withdrawn campaign 1 results
+
+Campaign 1's physics results came from the faulty GPU build and are not used as evidence. For reference, its last conversion ratios were UNF 0.796,
+breakeven 1.121, weapons-Pu 1.072 and breeder 1.175. The bug explains only about 0.4 % of the difference from Triplett. The burnups in S0.3 are
+kept because they barely depend on k. A CR still outside its band at equilibrium is a benchmark finding to report, not something to tune away.

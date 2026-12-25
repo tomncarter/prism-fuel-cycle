@@ -1740,8 +1740,12 @@ class CycleRunner:
             tol_pcm=cfg.search_tol_pcm, max_iter=cfg.search_max_iter,
             bounds=self._scale_bounds(),
         )
+        # Highest loading allowed (e.g. HALEU at its enrichment cap) and still short of k_target: with
+        # end_on_k that only shortens the next cycle, provided its BOC k clears the end-of-cycle limit.
+        capped = bool(not res.converged and cfg.end_on_k and res.x >= self._scale_bounds()[1] - 1e-9
+                      and target > res.k > 1.0 + cfg.eoc_margin_pcm * 1e-5 - bias + 2.0 * res.k_unc)
         with open(Path(self._cycle_dir(cycle)) / "reload_search.json", "w") as f:
-            json.dump({"k_target": cfg.k_target, "search_target": target, "bias": bias,
+            json.dump({"k_target": cfg.k_target, "search_target": target, "bias": bias, "capped": capped,
                        "search_model": "smeared" if self._smeared_search else "same",
                        "profile": (cfg.gpu_search_profile if cfg.search_backend == "gpu"
                                    else cfg.search_profile),
@@ -1749,7 +1753,10 @@ class CycleRunner:
                        **res.to_dict()}, f, indent=2)
         shutil.rmtree(search_root, ignore_errors=True)
 
-        if not res.converged:
+        if capped:
+            print(f"  reload at the loading cap (scale {res.x:.4f}): next BOC k, bank out = {res.k + bias:.5f}, "
+                  f"below k_target {cfg.k_target}; the next cycle will be shorter")
+        elif not res.converged:
             raise RuntimeError(
                 f"Reload search after cycle {cycle} did not converge "
                 f"(best scale {res.x:.4f}, k = {res.k:.5f} ± {res.k_unc:.5f}); "

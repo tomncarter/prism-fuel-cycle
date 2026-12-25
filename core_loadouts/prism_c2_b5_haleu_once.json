@@ -1,0 +1,210 @@
+{
+    "name": "prism_c2_b5_haleu_once",
+    "description": "Campaign 2: HALEU once-through at a fixed 16.5 % U-235, guidepost for Kemmerer Unit 1. Copy of prism_haleu165_rods.",
+    "source": "Project design. Geometry from Triplett, Loewen & Dooies, Nucl. Technol. 178 (2012) 186, Fig. 8 / Table III; HALEU vector from materials U_VECTORS['haleu']",
+    "cycle_length_days": 700,
+    "active_height_cm": 106.7,
+    "pin_design": "anl_sprism_driver",
+    "layout": {
+        "mode": "rings_with_overrides",
+        "rings": [
+            {
+                "range": [
+                    0,
+                    4
+                ],
+                "type": "inner_fuel"
+            },
+            {
+                "range": [
+                    5,
+                    7
+                ],
+                "type": "outer_fuel"
+            },
+            {
+                "range": [
+                    8,
+                    8
+                ],
+                "type": "radial_blanket"
+            },
+            {
+                "range": [
+                    9,
+                    10
+                ],
+                "type": "reflector"
+            },
+            {
+                "range": [
+                    11,
+                    11
+                ],
+                "type": "shield"
+            }
+        ],
+        "overrides": [
+            {
+                "comment": "Triplett 2012 Fig. 8. (q, r) frame: (0, n) straight up, (n, -n) lower-right, (-n, 0) lower-left."
+            },
+            {
+                "comment": "Centre: neutron source"
+            },
+            {
+                "q": 0,
+                "r": 0,
+                "type": "source"
+            },
+            {
+                "comment": "Ring 3 corners, alternating: 3 control (up, lower-right, lower-left) + 3 ultimate shutdown"
+            },
+            {
+                "q": 0,
+                "r": 3,
+                "sym": 3,
+                "type": "control"
+            },
+            {
+                "q": -3,
+                "r": 3,
+                "sym": 3,
+                "type": "ultimate_shutdown"
+            },
+            {
+                "comment": "Ring 6 edge midpoints: 6 control"
+            },
+            {
+                "q": 3,
+                "r": 3,
+                "sym": 6,
+                "type": "control"
+            },
+            {
+                "comment": "Ring 7 corners: 6 gas expansion modules"
+            },
+            {
+                "q": 0,
+                "r": 7,
+                "sym": 6,
+                "type": "gem"
+            },
+            {
+                "comment": "Corner notch: ring-8 corners reflector, ring-10 corners shield, ring-11 corners empty"
+            },
+            {
+                "q": 0,
+                "r": 8,
+                "sym": 6,
+                "type": "reflector"
+            },
+            {
+                "q": 0,
+                "r": 10,
+                "sym": 6,
+                "type": "shield"
+            },
+            {
+                "q": 0,
+                "r": 11,
+                "sym": 6,
+                "type": "empty"
+            }
+        ]
+    },
+    "expected_counts": {
+        "inner_fuel": 54,
+        "outer_fuel": 96,
+        "radial_blanket": 42,
+        "control": 9,
+        "ultimate_shutdown": 3,
+        "source": 1,
+        "gem": 6,
+        "reflector": 114,
+        "shield": 66,
+        "empty": 6
+    },
+    "assembly_types": {
+        "inner_fuel": {
+            "universe": "u_inner_fuel",
+            "fuel_params": {
+                "zr_frac": 0.1,
+                "u_vector": {
+                    "haleu": 0.8338,
+                    "depleted": 0.1662
+                }
+            }
+        },
+        "outer_fuel": {
+            "universe": "u_outer_fuel",
+            "fuel_params": {
+                "zr_frac": 0.1,
+                "u_vector": {
+                    "haleu": 0.8338,
+                    "depleted": 0.1662
+                }
+            }
+        },
+        "radial_blanket": {
+            "universe": "u_radial_blanket",
+            "fuel_params": {
+                "u235_frac": 0.002,
+                "pin_design": "anl_blanket"
+            }
+        },
+        "control": {
+            "universe": "u_control",
+            "absorber": {
+                "pins": 37,
+                "pin_od_cm": 2.1,
+                "b10_atom_frac": 0.9
+            },
+            "insertion": 0.0,
+            "comment": "37 x 2.10 cm B4C pins, 90 % B-10 (assumed design, chosen 2026-12-25; bench/rod_pins.py). Moved by the rod programme."
+        },
+        "ultimate_shutdown": {
+            "universe": "u_ultimate_shutdown",
+            "absorber": "shutdown_19",
+            "insertion": 0.0,
+            "comment": "Assumed pinned B4C design (geometry/absorbers.py); 0 = withdrawn, not moved by the rod programme"
+        },
+        "source": {
+            "universe": "u_source"
+        },
+        "gem": {
+            "universe": "u_gem"
+        },
+        "reflector": {
+            "universe": "u_reflector"
+        },
+        "shield": {
+            "universe": "u_shield"
+        },
+        "empty": {
+            "universe": "u_empty"
+        }
+    },
+    "fuel_cycle": {
+        "reload_mode": "haleu_once_through",
+        "external_feed": "reactor_grade",
+        "rod_program": true,
+        "rod_bank": [
+            "control"
+        ],
+        "rod_k_target": 1.0,
+        "shuffle": "low_leakage",
+        "driver_cycles": 3,
+        "end_on_k": true,
+        "gpu_trim_searches": true,
+        "gpu_deplete_warm_inactive": 3,
+        "gpu_first_active": 65,
+        "search_backend": "gpu",
+        "depletion_backend": "gpu",
+        "reaction_rate_mode": "flux",
+        "gpu_trim_eps": 0.0001,
+        "gpu_strict": true,
+        "fixed_reload": true
+    },
+    "pin_level": true,
+    "axial_zones": 5
+}

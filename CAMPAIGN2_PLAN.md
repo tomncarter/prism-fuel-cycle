@@ -43,6 +43,18 @@ shutdown margin available to pay for higher reload targets.
    pin models with movable rods (k 300–1,000 pcm low, so the bank came out too early). Files are kept. **Every campaign 1 k, burnup,
    conversion ratio, makeup and swing quoted below is provisional.**
 
+14. (2026-12-24) Triplett's percentages are read as wt% of fuel alloy. Noise is the top concern, so transports stay on the GPUs.
+15. (2026-12-24) The reactor runs at 100 % power between refuellings and shuffles; thermal storage or batteries follow the grid. The 86 %
+   figures below are for reference only.
+16. (2026-12-24) If burnup and shutdown margin conflict, the shutdown margin is kept and the burnup miss is reported.
+17. (2026-12-24) New test T4.5: discharged plutonium must no longer be weapon-grade (Pu-240/Pu-239 above 0.10).
+18. (2026-12-25) Driver pins: B1 keeps `anl_abr_driver`; the other cores use `anl_sprism_driver` (the breeder changes from
+   `anl_hcr_driver`). Cycles shorter than Triplett's are accepted.
+19. (2026-12-25) Control rods: 37 pins of 2.10 cm, 90 % B-10, in every core.
+20. (2026-12-25) B1's TRU is cut by 0.35 wt% of alloy, to 18.55 inner / 22.35 outer, and keeps 365 days.
+21. (2026-12-25) B4 and E3 are one run (`prism_c2_b4_weapons_pu`): same fuel, layout, content and cycle length. It is judged on both tables' criteria.
+22. (2026-12-25) E4 starts in the HALEU layout, without internal blankets, at 16.5 % U-235. It may never reach zero makeup; report the trend.
+
 ## What the decisions imply
 
 **The equilibrium core has to breed its own fissile.** External TRU per reload, campaign 1 pin runs (kg):
@@ -66,7 +78,7 @@ shutdown margin available to pay for higher reload targets.
   whatever its length, so shortening early cycles also shortens it. It should be set in days.
 
 **Read from the paper, 2026-12-24 (Table II, p. 192).** Contents are "wt%", driver fuel only; neither the table nor the text says
-whether that is of heavy metal or of the U-TRU-Zr alloy. The user confirmed "by weight"; the denominator is still open. The table also
+whether that is of heavy metal or of the U-TRU-Zr alloy. We use the alloy (decision 14). The table also
 gives fissile Pu (Pu-239 + Pu-241), which tests our isotope mixes whatever the denominator (`bench/triplett_basis.py`):
 
 | Core | Fissile Pu / TRU, Triplett | Our feed | Fissile Pu / TRU, ours |
@@ -155,8 +167,8 @@ Hottest assembly's cooling + 45 days' turnaround + time to work through the batc
 |---|---|---|---|
 | E1 | LWR UNF → EG24 | LWR UNF TRU, breakeven layout | Recovered TRU + UNF TRU |
 | E2 | Reactor-Pu → EG24 | Reactor-grade Pu, breakeven layout | Recovered TRU + reactor-grade Pu |
-| E3 | Weapons-Pu → EG24 | Weapons-grade Pu, breakeven layout | Recovered TRU + weapons-grade Pu |
-| E4 | HALEU → EG24 | HALEU, layout to be settled | Recovered TRU + HALEU |
+| E3 (same run as B4) | Weapons-Pu → EG24 | Weapons-grade Pu, breakeven layout | Recovered TRU + weapons-grade Pu |
+| E4 | HALEU → EG24 | HALEU 16.5 %, no internal blankets | Recovered TRU + HALEU |
 
 HALEU once-through: campaign 1 used a searched 15.7 %. With enrichments now fixed, the natural value is Natrium's published 16.5 %, which
 `prism_haleu.json` / `prism_haleu165_rods.json` already use. It is still a PRISM core at 840 MWth, so it is a comparison with Kemmerer, not
@@ -164,11 +176,12 @@ a model of it.
 
 ## Work before launch, in order
 
-1. **Settle the denominator of Triplett's Table II percentages.** The paper doesn't say; `loading_check` runs on both readings are under way.
+1. **Done: basis of Triplett's Table II percentages** is wt% of fuel alloy (2026-12-24). Next: choose each core's driver pin (tests running) and a weaker
+   startup content (`CAMPAIGN2_TEST_PLAN.md`, S0.3 and S0.6).
 2. **Done: cause of the pin/search offset** (issues 3, 4). The GPU code didn't clear old position data on surface crossings. A patched build
    agrees with the CPU (UNF startup core: +14 ± 31 pcm bank out, −61 ± 50 pcm bank in). Installed on both hosts 2026-12-24.
 3. **Loading checks** of each startup source in the breakeven layout at the fixed enrichment, HALEU included.
-4. **Runner changes:** fixed-enrichment reloads; end a cycle when the bank-out k reaches 1.002 instead of at a fixed length;
+4. **Runner changes:** fixed-enrichment reloads (built); separate startup and reload content; end a cycle when the bank-out k reaches 1.002 instead of at a fixed length;
    the 5 kW cooling rule above; for HALEU, a fixed reload enrichment and possibly a mid-run layout change.
 5. **Correct the pin/search offset at every depletion step** (T1.2a), measured before the first rod search.
 6. **Makeup report and test:** per reload, external fissile by source, TRU recovered, cooling and in stock; pass when external

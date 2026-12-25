@@ -150,6 +150,8 @@ Campaign 2 runner rules (2026-12-24; keys in the loadout's `fuel_cycle`; all but
   (`fuel_cycle/cycle_end.py`: line through up to 4 bank-out search transports + the current offset). `rod_program.json` steps carry `days`, `final`,
   `bank_out`, `end_prediction`, plus a `pending` step for resuming; use the cycle record's `cycle_days`, not the loadout's. `min_cycle_days` stops the run
   after a shorter cycle (not cycle 0); `jobq.py restart` accepts it and goes on.
+- A k-searched reload (`haleu_to_tru`) pinned at its loading cap below `k_target` is accepted under `end_on_k` if its BOC k clears the end-of-cycle
+  limit (`capped` in `reload_search.json`); otherwise it still halts. Campaign loadouts: `prism_c2_*` (`bench/make_campaign2_loadouts.py`); B4 also counts as E3.
 - `step_bias` (pin-level, **on by default**): the pin/search offset is re-measured each step (last 3 pairs); before a run's first step two transports measure
   it (`cycle_NNN/start_bias.json`).
 - `cooling_heat_kw` (5.0), `turnaround_days` (45), `plant_t_per_year` (100): `fuel_cycle/decay_heat.py`; a discharged batch returns once its hottest

@@ -41,6 +41,9 @@ class CoolingEntry:
     cycles_remaining: int  # cooling cycles left before NFRC processing
     source_cycle: int      # cycle index whose depletion_results.h5 holds the EOC composition
     hm_g: Dict[str, float] = field(default_factory=dict)  # EOC heavy metal at discharge
+    discharge_day: Optional[float] = None  # run day (CycleState.elapsed_days); None: before 2026-12-24
+    release_day: Optional[float] = None    # run day it is back from reprocessing (cooling_heat_kw);
+    # None: cycles_remaining decides
 
 
 @dataclass
@@ -101,6 +104,8 @@ class CycleState:
     # flatten: screen candidate patterns by transport (CycleRunner._screen_patterns).  None in
     # states from before 2026-12-19, which keep the old sorted flatten when resumed
     shuffle_screen: Optional[bool] = None
+    elapsed_days: float = 0.0     # irradiation days of every finished cycle (refuelling takes no time)
+    plant_free_day: float = 0.0   # run day the reprocessing plant finishes its last batch
     # cumulative HM flows: external_tru, makeup_u, waste, decay_loss, nfrc_in, fabricated
 
     # ------------------------------------------------------------------ I/O --
@@ -127,6 +132,8 @@ class CycleState:
             ledger_g=d.get("ledger_g", {}),
             slot_power=d.get("slot_power", {}),
             shuffle_screen=d.get("shuffle_screen"),
+            elapsed_days=d.get("elapsed_days", sum(v.get("cycle_days") or 0.0 for v in d["cycle_records"])),
+            plant_free_day=d.get("plant_free_day", 0.0),
         )
 
     def add_to_ledger(self, key: str, grams: float) -> None:

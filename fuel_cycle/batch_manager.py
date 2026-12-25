@@ -156,7 +156,8 @@ class BatchManager:
         still_cooling: list[CoolingEntry] = []
         for entry in state.cooling_queue:
             entry.cycles_remaining -= 1
-            if entry.cycles_remaining <= 0:
+            if (state.elapsed_days >= entry.release_day - 1e-6 if entry.release_day is not None
+                    else entry.cycles_remaining <= 0):
                 ready_for_nfrc.append(entry)
             else:
                 still_cooling.append(entry)
@@ -206,12 +207,14 @@ class BatchManager:
         cr_tolerance: float = 0.01,
         tru_mass_tolerance: float = 0.01,
         reload_scale_tolerance: float = 0.02,
+        cycle_length_tolerance: float = 0.05,
     ) -> bool:
         """
         Return True if the last `window` cycles are stable in every metric.
 
         Stability criteria (T7.1 / T7.3), each over the window:
-          - BOEC k-eff variation < keff_tolerance_pcm
+          - BOEC k-eff variation < keff_tolerance_pcm (bank-out k in rod-programme runs)
+          - cycle length variation < cycle_length_tolerance (relative)
           - CR variation < cr_tolerance (relative)
           - in-core TRU mass at BOC variation < tru_mass_tolerance (relative)
           - reload scale variation < reload_scale_tolerance (relative)
@@ -225,7 +228,15 @@ class BatchManager:
             return False
 
         recent = records[-window:]
-        keffs = [r.boec_keff for r in recent]
+        # Rod programme: the bank holds BOC k near 1, so judge the bank-out k (the reload transport's
+        # prediction for the next core), and the cycle length, which end_on_k lets vary
+        if all(r.rod_insertion and r.predicted_boec_keff is not None for r in recent):
+            keffs = [r.predicted_boec_keff for r in recent]
+        else:
+            keffs = [r.boec_keff for r in recent]
+        lengths = [r.cycle_days for r in recent if r.cycle_days]
+        if len(lengths) == window and _rel_range(lengths) >= cycle_length_tolerance:
+            return False
         keff_swing = (max(keffs) - min(keffs)) * 1e5  # pcm
         if keff_swing >= keff_tolerance_pcm:
             return False

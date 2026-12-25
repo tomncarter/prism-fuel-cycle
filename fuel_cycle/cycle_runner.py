@@ -36,6 +36,7 @@ Directory layout produced:
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
@@ -63,6 +64,7 @@ from fuel_cycle.nfrc import (
     NFRCConfig, HEAVY_METAL_ELEMENTS, TRU_ELEMENTS,
     nuclide_element, electrorefine, decay, fabricate, compute_tru_metrics, atomic_mass,
 )
+from fuel_cycle import cycle_end, disposition, makeup
 from fuel_cycle.batch_manager import BatchConfig, BatchManager
 from fuel_cycle.nuclide_trim import DROPPED_FILE, latest_dropped, trim_materials
 from fuel_cycle.seeds import SeedLog
@@ -161,6 +163,9 @@ class CycleRunnerConfig:
     # Fixed-content reloads (campaign 2): every fresh driver at its zone's startup content, no search.  One
     # search-model transport still records the next core's bank-out BOC k; k_target and k_max are not applied.
     fixed_reload: bool = False
+    # Fixed-content reloads at another content than the startup core's: {driver type: TRU/HM atom fraction}.
+    # The loadout's fuel_params are then the startup content only (a startup core weak enough to shut down).
+    reload_tru_frac: Optional[dict] = None
     k_target: float = 1.005
     k_max: float = 1.010
     search_profile: str = "quick"
@@ -181,6 +186,22 @@ class CycleRunnerConfig:
     rod_tol_pcm: float = 100.0
     rod_slope: float = 0.05               # first-guess dk per unit withdrawal (bank worth)
     rod_max_iter: int = 6
+    # Pin/search offset: re-measured at every depletion step (pin model's k at the step start minus the rod
+    # search's k at the same position, _step_bias), and before the first search of a run (_measure_start_bias).
+    # Off: one value per cycle, the mean of the last 3 cycles' BOC pairs, 0 in cycle 0 (campaign 1).
+    step_bias: bool = True
+
+    # End a cycle when the bank-out k, minus 2 sigma, falls to 1 + eoc_margin_pcm (fuel_cycle/cycle_end.py);
+    # cycle_length_days is then the longest a cycle may be.  Needs the rod programme.
+    end_on_k: bool = False
+    # Stop the run (state saved, jobq restart continues) after a cycle, other than cycle 0, shorter than this
+    min_cycle_days: Optional[float] = None
+
+    # Reprocess discharged fuel once its decay heat is below cooling_heat_kw per assembly, plus the plant's
+    # time for the batch and the turnaround (fuel_cycle/decay_heat.py).  None: a fixed count of cycles.
+    cooling_heat_kw: Optional[float] = None
+    turnaround_days: float = 45.0
+    plant_t_per_year: float = 100.0
 
     # Stuck-rod shutdown margin (T3.6): at every BOC, k with the whole rod_bank fully
     # inserted except the highest-worth rod, which stays fully withdrawn (one representative
@@ -491,6 +512,7 @@ class CycleRunner:
         self._timing: dict = {}          # this cycle's wall-clock record -> cycle_NNN/timing.json
         self._seeds: Optional[SeedLog] = None
         self._search_kind = "search"     # what _search_keff is searching for ("rod", "reload")
+        self._start_bias: Optional[tuple] = None   # (offset, sigma) measured before any pair exists
         self._stuck_slot: Optional[tuple] = None   # (q, r) of a bank rod held out (_stuck_rod_check)
 
     # ------------------------------------------------------------------ public
@@ -508,6 +530,7 @@ class CycleRunner:
         self._load_loadout()
         self._check_model_detail()
         self._check_rod_program()
+        self._check_campaign2()
 
         state = self._load_or_initialize_state()
         self._write_run_config(state, n_cycles)
@@ -515,7 +538,7 @@ class CycleRunner:
         for _ in range(n_cycles):
             cycle = state.current_cycle
             print(f"\n{'='*60}")
-            print(f"  Cycle {cycle:03d}  ({self.cfg.days_for(cycle):.0f} d  "
+            print(f"  Cycle {cycle:03d}  ({'up to ' if self.cfg.end_on_k else ''}{self.cfg.days_for(cycle):.0f} d  "
                   f"@ {self.cfg.power_MWth} MWth)")
             print(f"{'='*60}")
 
@@ -538,6 +561,12 @@ class CycleRunner:
             print(f"  Reload: {record.fresh_tru_kg:.1f} kg TRU "
                   f"({record.external_tru_kg:.1f} kg external), "
                   f"TRU stock left {record.tru_stock_kg:.1f} kg")
+
+            floor = self.cfg.min_cycle_days
+            if floor and cycle > 0 and record.cycle_days < floor - 1e-6:
+                raise RuntimeError(
+                    f"held: cycle {cycle} lasted {record.cycle_days:.0f} d, below min_cycle_days = {floor:.0f}. "
+                    f"State is saved; restarting the run accepts this and goes on with cycle {cycle + 1}")
 
             if stop_at_equilibrium and self.batch_mgr.is_at_equilibrium(
                 state,
@@ -634,6 +663,12 @@ class CycleRunner:
             "k_max": cfg.k_max,
             "reload_mode": cfg.reload_mode,
             "fixed_reload": bool(cfg.fixed_reload),
+            "reload_tru_frac": cfg.reload_tru_frac,
+            "step_bias": bool(cfg.step_bias and self._smeared_search),
+            "end_on_k": bool(cfg.end_on_k),
+            "min_cycle_days": cfg.min_cycle_days,
+            "cooling": ({"heat_kw": cfg.cooling_heat_kw, "turnaround_days": cfg.turnaround_days,
+                         "plant_t_per_year": cfg.plant_t_per_year} if cfg.cooling_heat_kw else None),
             "driver_cycles": {t: cfg.batch.for_type(t).max_cycles_in_core for t in sorted(self._driver_types)},
             "shuffle": cfg.shuffle,
             "shuffle_screen": cfg.shuffle_screen if cfg.shuffle == "flatten" else None,
@@ -1057,6 +1092,123 @@ class CycleRunner:
         print(f"  rod programme: bank {self._bank_types} holds k = {self.cfg.rod_k_target} "
               f"(reload search targets {self.cfg.k_target} with the bank out)")
 
+    def _check_campaign2(self) -> None:
+        """Settings that can't work together."""
+        cfg = self.cfg
+        if cfg.end_on_k and not cfg.rod_program:
+            raise ValueError("end_on_k needs the rod programme (it extrapolates bank-out k)")
+        if cfg.cooling_heat_kw and cfg.reload_mode == "haleu_once_through":
+            raise ValueError("cooling_heat_kw: nothing is reprocessed in reload mode haleu_once_through")
+        if cfg.reload_tru_frac is not None:
+            if not cfg.fixed_reload or cfg.reload_mode != "tru":
+                raise ValueError("reload_tru_frac needs fixed_reload and reload mode tru")
+            if set(cfg.reload_tru_frac) != set(self._driver_types):
+                raise ValueError(f"reload_tru_frac must name every driver type {sorted(self._driver_types)}")
+            if not all(0.0 < f <= cfg.max_tru_frac for f in cfg.reload_tru_frac.values()):
+                raise ValueError(f"reload_tru_frac {cfg.reload_tru_frac} outside (0, {cfg.max_tru_frac}]")
+
+    def _search_mats(self, in_core: dict, mats: dict) -> dict:
+        """`mats` as the search model needs them: smeared for pin-level runs, else unchanged."""
+        if not self._smeared_search:
+            return mats
+        return Smearer(self._base_mats_dict).smear(
+            mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
+
+    def _precise_keff(self, in_core: dict, mats: dict, rods: dict, workdir: Path, kind: str) -> tuple:
+        """(k, sigma) of the search model at the EOC check's statistics (eoc_margin_gpu_profile)."""
+        cfg = self.cfg
+        saved = cfg.gpu_search_profile, self._search_kind
+        cfg.gpu_search_profile, self._search_kind = cfg.eoc_margin_gpu_profile, kind
+        try:
+            k, s, _ = self._search_keff(in_core, mats, rods, workdir)
+        finally:
+            cfg.gpu_search_profile, self._search_kind = saved
+        shutil.rmtree(workdir, ignore_errors=True)
+        return k, s
+
+    def _measure_start_bias(self, state: CycleState, mats: dict, cycle_dir: str) -> None:
+        """
+        The pin/search offset before any depletion step has given one (a run's first cycle): one
+        transport of each model with the bank at the first rod search's starting point.  Kept in
+        cycle_NNN/start_bias.json, so a resumed run uses the same value.
+        """
+        if not (self._smeared_search and self.cfg.step_bias and self._bank_types) or self._bias_pairs(state):
+            return
+        path = Path(cycle_dir) / "start_bias.json"
+        if path.exists():
+            d = json.loads(path.read_text())
+        else:
+            x = self._last_bank_insertion(state)
+            self._warm_key = None                      # neither model starts from the other's source
+            self.cfg.search_model = "same"
+            try:
+                kp, sp = self._precise_keff(state.in_core, mats, self._rods(x), Path(cycle_dir) / "bias_pin", "bias_pin")
+            finally:
+                self.cfg.search_model = "smeared"
+            self._warm_key = None
+            ks, ss = self._precise_keff(state.in_core, self._search_mats(state.in_core, mats), self._rods(x),
+                                        Path(cycle_dir) / "bias_search", "bias_search")
+            d = {"insertion": x, "k_pin": kp, "k_pin_sd": sp, "k_search": ks, "k_search_sd": ss,
+                 "bias": kp - ks, "bias_sd": math.hypot(sp, ss)}
+            path.write_text(json.dumps(d, indent=1))
+        self._start_bias = (d["bias"], d["bias_sd"])
+        print(f"  pin/search offset before the first step: {d['bias'] * 1e5:+.0f} ± {d['bias_sd'] * 1e5:.0f} pcm")
+
+    def _step_bias(self, state: CycleState, log: list) -> tuple[float, float]:
+        """
+        (offset, sigma) to use at the next step: this cycle's last 3 steps' pin k minus search k at the same
+        bank position, weighted by their statistics.  Before the first step, _search_bias.
+        """
+        if not self._smeared_search:
+            return 0.0, 0.0
+        pairs = [(e["k"] - e.get("k_reference", e["k_search"]),
+                  max(math.hypot(e["k_unc"], e.get("k_reference_unc", e["k_search_unc"])), 1e-6))
+                 for e in log[-3:]] if self.cfg.step_bias else []
+        if not pairs:
+            measured = self._start_bias if not self._bias_pairs(state) else None
+            return self._search_bias(state), measured[1] if measured else 5e-4
+        w = [1.0 / s ** 2 for _, s in pairs]
+        return sum(wi * d for wi, (d, _) in zip(w, pairs)) / sum(w), sum(w) ** -0.5
+
+    def _plan_step(self, state: CycleState, cycle: int, mats: dict, log: list, bias: float, bias_sd: float,
+                   workdir: Path) -> dict:
+        """
+        Length of the next depletion step, whether it is the cycle's last, and the bank-out k behind that
+        choice (end_on_k).  Without end_on_k: the standard schedule.
+        """
+        cfg = self.cfg
+        i = len(log)
+        design = cfg.days_for(cycle)
+        if not cfg.end_on_k:
+            steps = cfg.timesteps_for(cycle)
+            return {"days": steps[i], "final": i == len(steps) - 1}
+        now = sum(e["days"] for e in log)
+        left = design - now
+        if i < len(cfg.first_steps_days) and left > cfg.first_steps_days[i]:
+            return {"days": float(cfg.first_steps_days[i]), "final": False}
+        dt = left / math.ceil(left / cfg.max_step_days - 1e-9)
+        points = [(e["bank_out"]["day"], e["bank_out"]["k"], e["bank_out"]["k_sd"]) for e in log if "bank_out" in e]
+        dep_sd = log[-1]["k_unc"] if log else 0.0
+        limit = 1.0 + cfg.eoc_margin_pcm / 1e5
+
+        def predict() -> dict:
+            s = points[-1][2] if points else 0.0
+            return cycle_end.predict_end([(t, k + bias, sd) for t, k, sd in points], now, design, limit,
+                                         math.sqrt(dep_sd ** 2 + 2.0 * s ** 2 + bias_sd ** 2))
+
+        out: dict = {}
+        pred = predict()
+        if cycle_end.point_wanted(points, now, pred["t_end"], dt):
+            k, s = self._precise_keff(state.in_core, self._search_mats(state.in_core, mats), self._rods(0.0),
+                                      workdir, "bank_out")
+            points.append((now, k, s))
+            out["bank_out"] = {"day": now, "k": k, "k_sd": s, "k_corrected": k + bias}
+            pred = predict()
+            print(f"  bank out at day {now:.0f}: k = {k + bias:.5f} ± {s:.5f}; cycle ends at day "
+                  f"{pred['t_end']:.0f} ({pred['reason']})")
+        days, final = cycle_end.next_step(now, pred["t_end"], dt)
+        return {"days": days, "final": final, "end_prediction": pred, **out}
+
     def _rod_search(self, in_core: dict, mats: dict, cycle: int, workdir: Path,
                     x0: float, bias: float) -> dict:
         """
@@ -1068,9 +1220,7 @@ class CycleRunner:
         supercritical fully in); "noise" = no accepted point, closest one used.
         """
         cfg = self.cfg
-        if self._smeared_search:
-            mats = Smearer(self._base_mats_dict).smear(
-                mats, {a: self._pin_lattices[in_core[a].assembly_type] for a in mats})
+        mats = self._search_mats(in_core, mats)
         target = cfg.rod_k_target - bias
         n_iter = n_warm = 0
         backends: list[str] = []
@@ -1117,26 +1267,42 @@ class CycleRunner:
         """
         cfg = self.cfg
         cycle_dir = self._cycle_dir(cycle)
-        timesteps = cfg.timesteps_for(cycle)
         dep_h5 = os.path.join(cycle_dir, "depletion_results.h5")
         log_path = Path(cycle_dir) / "rod_program.json"
-        done, prev = 0, None
+        done, prev, complete = 0, None, False
         if os.path.exists(dep_h5):
             prev = openmc.deplete.Results(dep_h5)
             done = len(prev) - 1
-        log = json.loads(log_path.read_text())["steps"][:done] if log_path.exists() else []
-        if done >= len(timesteps):
+        saved = json.loads(log_path.read_text()) if log_path.exists() else {"steps": []}
+        log = saved["steps"][:done]
+        if done:
+            kk = prev.get_keff()[1]
+            pend = saved.get("pending")
+            if pend and len(log) == done - 1 == pend["step"]:   # stopped between the results and the log
+                log.append({**pend, "k": float(kk[done - 1][0]), "k_unc": float(kk[done - 1][1])})
+            # only a cycle's last step runs the end-of-cycle solve; the others leave k = 0 there
+            complete = kk[-1][0] > 0.0 if cfg.end_on_k else done >= len(cfg.timesteps_for(cycle))
+            if cfg.end_on_k and len(log) != done:
+                raise RuntimeError(f"{log_path} has {len(log)} steps, the results {done}: can't resume this cycle")
+        if complete:
             print(f"  Depletion already complete ({done} steps); reusing results")
             return dep_h5, log
         if done:
-            print(f"  Resuming rod-programme depletion at step {done}/{len(timesteps)}")
-        bias = self._search_bias(state)
+            print(f"  Resuming rod-programme depletion at step {done}")
         last = log[-1]["insertion"] if log else self._last_bank_insertion(state)
+        bias = self._search_bias(state)
 
-        for i in range(done, len(timesteps)):
+        for i in itertools.count(done):
             mats = per_asm_mats if prev is None else self._regroup(
                 self._export(cycle_dir, prev, -1), state.in_core)
             t_step = time.time()
+            if cfg.step_bias:
+                bias, bias_sd = self._step_bias(state, log)
+            else:
+                bias_sd = 5e-4
+            with self._timed("end_prediction"):
+                plan = self._plan_step(state, cycle, mats, log, bias, bias_sd, Path(cycle_dir) / "bank_out")
+            days, final = plan["days"], plan["final"]
             self._search_kind = "rod"
             with self._timed("rod_search"):
                 pos = self._rod_search(state.in_core, mats, cycle,
@@ -1145,8 +1311,12 @@ class CycleRunner:
             if i == 0 and self._reference_wanted:
                 with self._timed("bos_reference"):
                     pos.update(self._bos_reference(state.in_core, mats, last, Path(cycle_dir) / "bos_reference"))
+            entry = {"step": i, **plan, "bias": bias, **pos}
+            head = {"rod_k_target": cfg.rod_k_target, "bank": self._bank_types}
+            log_path.write_text(json.dumps({**head, "steps": log, "pending": entry}, indent=1))
             t_dep = time.time()
-            print(f"  step {i}/{len(timesteps)}: bank at {last:.3f} ({pos['status']})")
+            print(f"  step {i} ({days:.1f} d{', the last' if final else ''}): bank at {last:.3f} ({pos['status']}), "
+                  f"offset {bias * 1e5:+.0f} pcm")
             model = self._model(state.in_core, per_asm_mats, cfg.profile, self._rods(last))
             make_operator = self._operator(model, cycle_dir, prev)
             orig_dir = os.getcwd()
@@ -1156,22 +1326,22 @@ class CycleRunner:
                 with self._timed("depletion"):
                     operator = make_operator()
                     t_init = time.time() - t_dep
-                    _FreshRestartCECM(operator, timesteps=[timesteps[i]], power=cfg.power_W,
-                                      timestep_units="d").integrate(final_step=i == len(timesteps) - 1)
+                    _FreshRestartCECM(operator, timesteps=[days], power=cfg.power_W,
+                                      timestep_units="d").integrate(final_step=final)
             finally:
                 os.chdir(orig_dir)
             dep_s = time.time() - t_dep
-            self._timing["steps"].append({"step": i, "days": timesteps[i],
+            self._timing["steps"].append({"step": i, "days": days,
                                           "rod_search_s": round(t_dep - t_step, 1),   # step 0: with bos_reference
                                           "depletion_s": round(dep_s, 1),
                                           "rod_evaluations": pos.get("evaluations"),
                                           **self._depletion_detail(operator, t_init, dep_s)})
             prev = openmc.deplete.Results(dep_h5)
             k = prev.get_keff()[1][i]   # this step's BOS solve, at the new bank position
-            log.append({"step": i, "days": timesteps[i], **pos,
-                        "k": float(k[0]), "k_unc": float(k[1])})
-            log_path.write_text(json.dumps({"rod_k_target": cfg.rod_k_target,
-                                            "bank": self._bank_types, "steps": log}, indent=1))
+            log.append({**entry, "k": float(k[0]), "k_unc": float(k[1])})
+            log_path.write_text(json.dumps({**head, "steps": log}, indent=1))
+            if final:
+                break
         return dep_h5, log
 
     def _regroup(self, by_name: dict, in_core: dict) -> dict:
@@ -1206,6 +1376,9 @@ class CycleRunner:
             state.add_to_ledger("initial_tru", _tru_g(boc_hm))
             state.add_to_ledger("initial_u", sum(boc_hm.values()) - _tru_g(boc_hm))
 
+        with self._timed("start_bias"):
+            self._measure_start_bias(state, per_asm_mats, cycle_dir)
+
         # ---- Stuck-rod shutdown margin at BOC (T3.6) --------------------------
         with self._timed("stuck_rod"):
             stuck = self._stuck_rod_check(state, cycle, per_asm_mats)
@@ -1217,6 +1390,9 @@ class CycleRunner:
         else:
             with self._timed("depletion"):
                 dep_h5 = self._deplete(model, cycle_dir, cycle)
+        steps = [e["days"] for e in rod_log] or self.cfg.timesteps_for(cycle)
+        days = sum(steps)
+        self._timing.update(cycle_days=days, n_steps=len(steps))
         t_eoc = time.time()
         results = openmc.deplete.Results(dep_h5)
         boec_k, boec_u, eoec_k, eoec_u = _read_keff(results)
@@ -1228,7 +1404,7 @@ class CycleRunner:
         boc_hm = _sum_comps(self._asm_hm_g(boc_mats, mid) for mid in in_core_ids)
         eoc_hm = _sum_comps(self._asm_hm_g(eoc_mats, mid) for mid in in_core_ids)
         tru_g, ma_frac = compute_tru_metrics(boc_hm)
-        cr = _compute_cr(cycle_dir, self.cfg.timesteps_for(cycle))
+        cr = _compute_cr(cycle_dir, steps)
         self._update_burn(state, boc_mats, eoc_mats)
 
         # ---- Bank-out k at EOC (T1.2b), before the core is unloaded ------------
@@ -1239,16 +1415,29 @@ class CycleRunner:
 
         # ---- Discharge and cooling ------------------------------------------
         slot_before = {mid: (e.position_id, e.fima) for mid, e in state.in_core.items()}
+        state.elapsed_days += days
         ready_for_nfrc, newly_discharged = self.batch_mgr.step(state, cycle)
         for entry in newly_discharged:
             entry.hm_g = self._asm_hm_g(eoc_mats, entry.material_id)
+            entry.discharge_day = state.elapsed_days
+        if newly_discharged:                                   # T4.5: Pu-240/Pu-239 of what left the core
+            doc = disposition.report(cycle, [(e.material_id, e.hm_g, slot_before[e.material_id][1])
+                                             for e in newly_discharged])
+            (Path(cycle_dir) / disposition.FILE).write_text(json.dumps(doc, indent=1))
+        if self.cfg.cooling_heat_kw and newly_discharged:
+            with self._timed("decay_heat"):
+                self._schedule_release(state, newly_discharged, cycle_dir)
 
         # ---- NFRC: decay, electrorefine, add to U/TRU stocks ----------------
         nfrc = self.cfg.nfrc
-        discharged_tru_g = 0.0
+        discharged_tru_g = recovered_tru_g = 0.0
+        stock_before_g = sum(state.tru_stock_g.values())
         for entry in ready_for_nfrc:
-            cooling = self.cfg.batch.for_type(entry.assembly_type).cooling_cycles
-            hm = decay(entry.hm_g, cooling * self.cfg.cycle_length_days / 365.25)
+            if entry.discharge_day is not None:
+                wait = state.elapsed_days - entry.discharge_day
+            else:                                              # discharged before 2026-12-24
+                wait = self.cfg.batch.for_type(entry.assembly_type).cooling_cycles * self.cfg.cycle_length_days
+            hm = decay(entry.hm_g, wait / 365.25)
             if self.cfg.reload_mode == "haleu_once_through":   # no reprocessing
                 discharged_tru_g += _tru_g(hm)
                 state.add_to_ledger("stored", sum(hm.values()))
@@ -1259,6 +1448,7 @@ class CycleRunner:
                 for n, g in product.items():
                     stock[n] = stock.get(n, 0.0) + g
             discharged_tru_g += _tru_g(hm)
+            recovered_tru_g += sum(tru.values())
             state.add_to_ledger("nfrc_in", sum(entry.hm_g.values()))
             state.add_to_ledger("decay_loss", sum(entry.hm_g.values()) - sum(hm.values()))
             state.add_to_ledger("waste", sum(waste.values()))
@@ -1279,6 +1469,7 @@ class CycleRunner:
         with self._timed("fabrication"):
             fresh_entries, fab_totals = self._reload(state, cycle, scale)
             self.batch_mgr.load_fresh(state, fresh_entries)
+            self._makeup_report(state, cycle, fresh_entries, fab_totals, stock_before_g, recovered_tru_g)
         if self.cfg.depletion_backend == "gpu":
             # the last step's axial companion overlapped EOC, refuelling and the reload search
             from fuel_cycle.gpu_deplete import collect_detached_axial
@@ -1288,7 +1479,7 @@ class CycleRunner:
 
         return CycleRecord(
             cycle=cycle,
-            cycle_days=self.cfg.days_for(cycle),
+            cycle_days=days,
             boec_keff=boec_k,
             boec_keff_unc=boec_u,
             eoec_keff=eoec_k,
@@ -1319,6 +1510,32 @@ class CycleRunner:
             stuck_rod_slot=stuck["worst_slot"] if stuck else None,
             bank_in_k=stuck["k_all_in"] if stuck else None,
         )
+
+    def _schedule_release(self, state: CycleState, discharged: list, cycle_dir: str) -> None:
+        """Day this batch comes back from reprocessing (fuel_cycle/decay_heat.py) -> cooling.json."""
+        from fuel_cycle.decay_heat import cooling_days, schedule_batch
+        cfg = self.cfg
+        cool = cooling_days(cycle_dir, [e.material_id for e in discharged], cfg.cooling_heat_kw, cfg.chain_file)
+        doc = schedule_batch(cool, sum(sum(e.hm_g.values()) for e in discharged) / 1000.0, state.elapsed_days,
+                             state.plant_free_day, cfg.turnaround_days, cfg.plant_t_per_year)
+        state.plant_free_day = doc["plant_finish_day"]
+        for e in discharged:
+            e.release_day = doc["release_day"]
+        (Path(cycle_dir) / "cooling.json").write_text(json.dumps(
+            {**doc, "limit_kw": cfg.cooling_heat_kw, "days_to_limit": cool}, indent=1))
+        print(f"  discharged batch: below {cfg.cooling_heat_kw:g} kW after {doc['hottest_cool_days']:.0f} d, "
+              f"back from reprocessing after {doc['delay_days']:.0f} d")
+
+    def _makeup_report(self, state: CycleState, cycle: int, fresh: list, totals: dict, before_g: float,
+                       recovered_g: float) -> None:
+        """makeup.json: external fissile in this reload, by source (fuel_cycle/makeup.py)."""
+        doc = makeup.report(cycle, totals["sources"],
+                            [(e.fresh_hm_vec, _hm_mol(self._ref_mats[e.assembly_type])) for e in fresh],
+                            before_g, recovered_g, sum(state.tru_stock_g.values()),
+                            sum(_tru_g(e.hm_g) for e in state.cooling_queue))
+        (Path(self._cycle_dir(cycle)) / makeup.FILE).write_text(json.dumps(doc, indent=1))
+        print(f"  makeup: {doc['external_fissile_kg']:.1f} kg external fissile in reload {doc['reload']}"
+              + ("" if doc["closes"] else f"; WARNING: does not close {doc['closure']}"))
 
     def _update_burn(self, state: CycleState, boc_mats: dict, eoc_mats: dict) -> None:
         """FIMA and loaded HM per assembly; last cycle's relative power per driver slot."""
@@ -1730,14 +1947,22 @@ class CycleRunner:
 
     def _search_bias(self, state: CycleState) -> float:
         """
-        Mean (pin-model BOEC k - smeared search k) over the last 3 cycles; 0 when
-        searches run on the run's own model or no pair exists yet.  The pair is the
+        Mean (pin-model BOEC k - smeared search k) over the last 3 cycles; before there is a
+        pair, the start measurement (_measure_start_bias) or 0; 0 when searches run on the run's own model.  The pair is the
         search model's BOC k at the chosen bank position when the cycle has one (its
         reference solve, _bos_reference, else the rod search's accepted point; the
         pin BOEC k is then rods-in), else the previous reload search's prediction.
         """
         if not self._smeared_search:
             return 0.0
+        d = self._bias_pairs(state)
+        if d:
+            return sum(d[-3:]) / len(d[-3:])
+        return self._start_bias[0] if self._start_bias else 0.0
+
+    @staticmethod
+    def _bias_pairs(state: CycleState) -> list[float]:
+        """BOC pin k minus search k of every finished cycle that has both."""
         recs = state.cycle_records
         d = []
         for a, b in zip([None] + recs, recs):
@@ -1745,7 +1970,7 @@ class CycleRunner:
                 d.append(b.boec_keff - b.boec_search_keff)
             elif a is not None and a.predicted_boec_keff is not None and a.search_model == "smeared":
                 d.append(b.boec_keff - a.predicted_boec_keff)
-        return sum(d[-3:]) / len(d[-3:]) if d else 0.0
+        return d
 
     def _transport_keff(self, in_core: dict, cycle: int, workdir: Path,
                         rods: Optional[dict] = None) -> tuple[float, float]:
@@ -1798,12 +2023,13 @@ class CycleRunner:
             avail_frac = min(self.cfg.max_tru_frac, stock_mol / driver_mol) if driver_mol else 0.0
 
         totals = {"tru": 0.0, "external": 0.0, "makeup_u": 0.0, "enriched_u": 0.0,
-                  "tru_frac": {}, "enriched_u_frac": {}}
+                  "tru_frac": {}, "enriched_u_frac": {},
+                  "sources": {}}              # source -> {nuclide: grams}, all assembly types
         fresh: list[InCoreEntry] = []
         for asm_type, slots in sorted(by_type.items()):
             ref = self._ref_mats[asm_type]
             if asm_type in self._driver_types and mode == "tru":
-                tru_frac = self._startup_tru_frac(asm_type) * scale
+                tru_frac = (self.cfg.reload_tru_frac or {}).get(asm_type, self._startup_tru_frac(asm_type)) * scale
                 if tru_frac <= 0.0:
                     raise ValueError(
                         f"'{asm_type}' starts on U-only fuel; use reload_mode "
@@ -1843,6 +2069,10 @@ class CycleRunner:
             totals["external"] += ext_g
             totals["makeup_u"] += makeup_g
             totals["enriched_u"] += enr_g
+            for name, part in (("recovered_tru", fab.from_tru_stock), ("external_tru", fab.from_external),
+                               ("enriched_u", fab.from_enriched_u), ("recovered_u", fab.from_u_stock),
+                               ("makeup_u", fab.from_makeup_u)):
+                totals["sources"][name] = _sum_comps((totals["sources"].get(name, {}), part))
             if not dry_run:
                 state.add_to_ledger("external_tru", ext_g)
                 state.add_to_ledger("makeup_u", makeup_g)
@@ -1920,6 +2150,18 @@ if __name__ == "__main__":
     ap.add_argument("--fixed-reload", action=argparse.BooleanOptionalAction, default=None,
                     help="reload every driver at its startup content, no k search; one transport records the next "
                          "BOC k (default: the loadout's fuel_cycle.fixed_reload, else off)")
+    ap.add_argument("--end-on-k", action=argparse.BooleanOptionalAction, default=None,
+                    help="end a cycle when bank-out k minus 2 sigma falls to 1 + --eoc-margin-pcm; the cycle "
+                         "length is then the maximum (default: the loadout's fuel_cycle.end_on_k, else off)")
+    ap.add_argument("--min-cycle-days", type=float,
+                    help="stop the run after a cycle (not cycle 0) shorter than this (default: the loadout's "
+                         "fuel_cycle.min_cycle_days, else off)")
+    ap.add_argument("--step-bias", action=argparse.BooleanOptionalAction, default=None,
+                    help="pin-level runs: re-measure the pin/search offset at every step (default: the "
+                         "loadout's fuel_cycle.step_bias, else on)")
+    ap.add_argument("--cooling-heat-kw", type=float,
+                    help="reprocess fuel once its decay heat is below this many kW per assembly, plus plant time "
+                         "and turnaround (default: the loadout's fuel_cycle.cooling_heat_kw, else a fixed cycle)")
     ap.add_argument("--no-stop", action="store_true",
                     help="run all cycles even after equilibrium is detected")
     ap.add_argument("--no-search", action="store_true",
@@ -2073,6 +2315,13 @@ if __name__ == "__main__":
         enriched_u_feed=pick(opts.enriched_u_feed, "enriched_u_feed", "haleu"),
         search_reload=not opts.no_search,
         fixed_reload=bool(pick(opts.fixed_reload, "fixed_reload", False)),
+        reload_tru_frac=mission.get("reload_tru_frac"),
+        step_bias=bool(pick(opts.step_bias, "step_bias", True)),
+        end_on_k=bool(pick(opts.end_on_k, "end_on_k", False)),
+        min_cycle_days=pick(opts.min_cycle_days, "min_cycle_days", None),
+        cooling_heat_kw=pick(opts.cooling_heat_kw, "cooling_heat_kw", None),
+        turnaround_days=float(mission.get("turnaround_days", 45.0)),
+        plant_t_per_year=float(mission.get("plant_t_per_year", 100.0)),
         k_target=pick(opts.k_target, "k_target", 1.005),
         k_max=pick(opts.k_max, "k_max", 1.010),
         max_step_days=opts.max_step_days,

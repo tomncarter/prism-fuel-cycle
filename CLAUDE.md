@@ -144,6 +144,23 @@ core's bank-out BOC k in `reload_search.json`; `k_target`/`k_max` are ignored. N
 Triplett benchmark loadouts `prism_<mission>_triplett_{hm,alloy}.json` (`bench/make_triplett_loadouts.py`): Table II contents read as wt% of
 heavy metal or of alloy, with his fissile share (`PU_VECTORS` `triplett_*`).
 
+Campaign 2 runner rules (2026-12-24; keys in the loadout's `fuel_cycle`; all but `step_bias` off by default; don't change them in an existing run):
+- `reload_tru_frac` `{type: TRU/HM atom fraction}` (needs `fixed_reload`): reload content; the loadout's own content is then the startup core only.
+- `end_on_k` (`--end-on-k`): the cycle ends when bank-out k − 2σ reaches 1 + `eoc_margin_pcm`, `cycle_length_days` at most
+  (`fuel_cycle/cycle_end.py`: line through up to 4 bank-out search transports + the current offset). `rod_program.json` steps carry `days`, `final`,
+  `bank_out`, `end_prediction`, plus a `pending` step for resuming; use the cycle record's `cycle_days`, not the loadout's. `min_cycle_days` stops the run
+  after a shorter cycle (not cycle 0); `jobq.py restart` accepts it and goes on.
+- `step_bias` (pin-level, **on by default**): the pin/search offset is re-measured each step (last 3 pairs); before a run's first step two transports measure
+  it (`cycle_NNN/start_bias.json`).
+- `cooling_heat_kw` (5.0), `turnaround_days` (45), `plant_t_per_year` (100): `fuel_cycle/decay_heat.py`; a discharged batch returns once its hottest
+  assembly is below the limit + plant time + turnaround (`cooling.json`), used at the first refuelling after. Off: one cycle's cooling.
+- Always written: `makeup.json` (external fissile per reload, closure, T7.5) and `disposition.json` (T4.5, Pu-240/Pu-239 > 0.10 in discharged drivers).
+- Early stop at equilibrium: rod-programme runs now use bank-out k and require cycle length within 5 %.
+```bash
+./run_openmc.sh python -m fuel_cycle.makeup runs/<run>
+./run_openmc.sh python -m fuel_cycle.disposition runs/<run>    # older runs too
+```
+
 Loading patterns (`fuel_cycle/shuffle.py`; `--shuffle` or `fuel_cycle.shuffle` in the loadout; run dir
 gets `__sh-<strategy>`): `in_place` (default, old behaviour), `out_in`, `low_leakage` (each zone's oldest
 batch on the zone edge, the rest as `flatten`), `flatten` (most reactive into the slots with the least
